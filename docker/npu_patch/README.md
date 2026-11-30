@@ -14,6 +14,12 @@ Target versions and commit pins are the `ARG *_COMMIT` values in `Dockerfile.npu
 | `sgl-kernel-npu.patch`                    | sgl-kernel-npu 2026.11.0.post4                     | unchanged from the 920 image                                                                                                                                                                                                                                                                                                                                                                                     |
 | `hyper-multicore-ready-init.patch`        | hyper-multicore 530be72 (`moonep` branch snapshot) | ready-state initialization race fix                                                                                                                                                                                                                                                                                                                                                                              |
 
+The NPU RL image applies this patch after the corresponding image patch:
+
+| Patch | Files and behavior |
+| --- | --- |
+| `mindspeed-bridge-qwen-moe-routers-gdn-backends.patch` | Qwen4Exp `model.py` enumerates decoder MoE routers and `gdn.py` selects the requested convolution path. Qwen3-VL `gated_delta_net.py` selects the GDN backend and `flash_gated_delta_rule.py` calls its AscendC operators. |
+
 The Qwen3.5 9B/35B SGLang optimization series from the v0.5.15 image is not
 carried to SGLang `eef42710c4507a506b`: that release includes native
 Qwen3.8-Flash-Next NPU support, while the old Qwen3.5 model code was
@@ -23,9 +29,8 @@ runtime compatibility changes.
 MindSpeed-Bridge's Qwen4Exp feature series lives on the `qwen4_exp_lazy` branch
 of https://gitcode.com/hw-pbclouds/MindSpeed-Bridge (push the local branch
 before building the image) and `Dockerfile.npu` pins the branch head through
-`MINDSPEED_BRIDGE_COMMIT`. `mindspeed-bridge-qwen4-mtp-kwargs.patch` is the one
-Relax-local integration patch applied after that checkout; keep it in sync with
-the branch when the fix is folded upstream.
+`MINDSPEED_BRIDGE_COMMIT`. `mindspeed-bridge-qwen4-mtp-kwargs.patch` is applied first, followed by
+`mindspeed-bridge-qwen-moe-routers-gdn-backends.patch` for the RL models.
 
 `mindspeed-bridge.patch`, `mindspeed-bridge-qwen4-exp.patch`, `mindspeed.patch` and
 `torch-memory-saver.patch` are intentionally not present in this NPU stack.

@@ -176,7 +176,9 @@ RUN pip_install() { pip install "$@" || pip install --index-url https://pypi.org
     cd /root/TransformerEngineNPU && git checkout ${TRANSFORMER_ENGINE_NPU_COMMIT} && pip install -e . --no-build-isolation && \
     cd /root/MindSpeed && git checkout ${MINDSPEED_COMMIT} && \
     cd /root/MindSpeed-Ops && git checkout ${MINDSPEED_OPS_COMMIT} && pip_install regex && pip_install -e . --no-build-isolation --no-deps && \
-    cd /root/MindSpeed-Bridge && git checkout ${MINDSPEED_BRIDGE_COMMIT} && pip install -r requirements.txt && pip install -e . --no-deps
+    cd /root/MindSpeed-Bridge && git checkout ${MINDSPEED_BRIDGE_COMMIT} && \
+    sed -i 's/^transformers==5[.]3[.]0$/transformers==5.16.1/' requirements.txt && \
+    pip install -r requirements.txt && pip install -e . --no-deps
 
 # Keep Relax code changes out of the dependency cache.
 COPY docker/npu_patch /root/Relax/docker/npu_patch
@@ -199,6 +201,7 @@ RUN cd /root/Megatron-Bridge && \
     git add . && git commit -m "adapt for Relax" && \
     cd /root/MindSpeed-Bridge && \
     patch -p1 < /root/Relax/docker/npu_patch/mindspeed-bridge-qwen4-mtp-kwargs.patch && \
+    git apply /root/Relax/docker/npu_patch/mindspeed-bridge-qwen-moe-routers-gdn-backends.patch && \
     git add . && git commit -m "adapt for Relax"
 
 # HyperMulticore provides the native MegaMoE kernels for training.

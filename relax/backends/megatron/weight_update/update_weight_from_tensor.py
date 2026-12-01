@@ -75,6 +75,7 @@ class UpdateWeightFromTensor:
         self.model_name = model_name
         self.quantization_config = quantization_config
         self.weight_version = 0
+        self._synced_ple = None
         self._ipc_allocator_version: int | None = None
         self._ipc_bucket_allocator: IpcBucketAllocator | None = None
 
@@ -159,6 +160,7 @@ class UpdateWeightFromTensor:
         Global source rank (DP=TP=PP=0) creates NCCL for distributed. Map ranks
         to colocated IPC engines.
         """
+        self._synced_ple = None
         self.rollout_engines = rollout_engines
         explicit_placement = engine_gpu_counts is not None and engine_gpu_offsets is not None
         if getattr(self, "_auto_expert_routing", False):
@@ -487,6 +489,11 @@ class UpdateWeightFromTensor:
 
         self.weight_version += 1
 
+        # A failed update invalidates all cached fingerprints for the next attempt.
+        previous_ple, self._synced_ple = self._synced_ple, None
+        pending_ple = None
+        iterator_options = {}
+
         # Pause/flush must cover both IPC and distributed-broadcast engines,
         # otherwise NCCL-path engines see torn reads and stale radix-KV cache.
         all_engines = list(self.rollout_engines) + list(self.distributed_rollout_engines)
@@ -517,6 +524,18 @@ class UpdateWeightFromTensor:
         dist.barrier(group=get_gloo_group())
 
         megatron_local_weights = self.weights_getter()
+
+        if (
+            getattr(self.args, "reuse_frozen_ple_weights", False)
+            and self.args.colocate
+            and self.args.megatron_to_hf_mode == "bridge"
+            and self.args.pipeline_model_parallel_size == 1
+            and not self.distributed_rollout_engines
+            and not self.lora_enabled
+            and getattr(self.args, "sglang_enable_weights_cpu_backup", False)
+        ):
+            skip, pending_ple = self._hf_weight_iterator.plan_frozen_ple_sync(megatron_local_weights, previous_ple)
+            iterator_options["skip_ple"] = skip
 
         if self.lora_enabled and self.lora_merge_mode:
             renamed = {strip_param_name_prefix(k): v for k, v in megatron_local_weights.items()}
@@ -551,7 +570,9 @@ class UpdateWeightFromTensor:
         long_lived_tensors = None
         try:
             with export_ctx:
-                for hf_named_tensors in self._hf_weight_iterator.get_hf_weight_chunks(megatron_local_weights):
+                for hf_named_tensors in self._hf_weight_iterator.get_hf_weight_chunks(
+                    megatron_local_weights, **iterator_options
+                ):
                     dispatch_errors = []
                     current_refs, long_lived_tensors = self._send_hf_params(
                         hf_named_tensors, dispatch_errors=dispatch_errors
@@ -619,6 +640,7 @@ class UpdateWeightFromTensor:
             if not defer_generation:
                 ray.get([engine.continue_generation.remote() for engine in all_engines])
         dist.barrier(group=get_gloo_group())
+        self._synced_ple = pending_ple
 
     def _routed_engine_call(self, engines: Sequence[ActorHandle], method: str, **kwargs) -> None:
         refs = []

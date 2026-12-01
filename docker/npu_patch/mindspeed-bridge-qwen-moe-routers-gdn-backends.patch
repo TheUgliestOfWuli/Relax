@@ -1,0 +1,192 @@
+diff --git a/mindspeed_bridge/models/qwen4_exp/modelling_qwen4_exp/gdn.py b/mindspeed_bridge/models/qwen4_exp/modelling_qwen4_exp/gdn.py
+index e5def50..4b77838 100644
+--- a/mindspeed_bridge/models/qwen4_exp/modelling_qwen4_exp/gdn.py
++++ b/mindspeed_bridge/models/qwen4_exp/modelling_qwen4_exp/gdn.py
+@@ -311,8 +311,10 @@ class GatedDeltaNet(MegatronModule):
+             dtype=config.params_dtype,
+         )
+         setattr(self.conv1d.weight, "tensor_model_parallel", True)
++        setattr(self.conv1d.weight, "partition_dim", 0)
+         if conv_bias:
+             setattr(self.conv1d.bias, "tensor_model_parallel", True)
++            setattr(self.conv1d.bias, "partition_dim", 0)
+ 
+         # Time step projection (discretization)
+         self.num_v_heads_local_tp = self.num_value_heads // self.tp_size
+diff --git a/mindspeed_bridge/models/qwen4_exp/modelling_qwen4_exp/model.py b/mindspeed_bridge/models/qwen4_exp/modelling_qwen4_exp/model.py
+index aa3a838..aa4ca6b 100644
+--- a/mindspeed_bridge/models/qwen4_exp/modelling_qwen4_exp/model.py
++++ b/mindspeed_bridge/models/qwen4_exp/modelling_qwen4_exp/model.py
+@@ -292,6 +292,14 @@ class Qwen4ExpModel(GPTModel):
+                 pg_collection=self.pg_collection,
+             )
+ 
++    def iter_decoder_moe_routers(self):
++        """Yield this chunk's backbone routers with their global Megatron layer numbers."""
++        for layer in self.decoder.layers:
++            router = layer.mlp.router
++            if router.is_mtp_layer or router.layer_number != layer.layer_number:
++                raise RuntimeError(f"Inconsistent decoder router at global layer {layer.layer_number}")
++            yield router
++
+     def forward(
+         self,
+         input_ids: Tensor,
+diff --git a/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/flash_gated_delta_rule.py b/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/flash_gated_delta_rule.py
+index 8ea5da4..32ce77d 100644
+--- a/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/flash_gated_delta_rule.py
++++ b/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/flash_gated_delta_rule.py
+@@ -7,9 +7,9 @@ import torch
+ 
+ # import Ascend C operators
+ try:
+-    import fla_npu
++    from fla_npu.ops import ascendc
+ except ModuleNotFoundError:
+-    fla_npu = None
++    ascendc = None
+ 
+ from mindspeed_ops.api.triton.chunk_scaled_dot_kkt import chunk_scaled_dot_kkt_fwd
+ from mindspeed_ops.api.triton.cumsum import chunk_local_cumsum
+@@ -139,11 +139,11 @@ def flash_chunk_gated_delta_rule_fwd(
+     A = A.transpose(1, 2).contiguous()
+     beta = beta.transpose(1, 2).contiguous().float()
+ 
+-    w, u = torch.ops.npu.npu_recompute_w_u_fwd(
++    w, u = ascendc.npu_recompute_w_u_fwd(
+         k, v, beta, A, chunk_size, g=g, gk=None, cu_seqlens=cu_seqlens1, chunk_indices=chunk_indices
+     )
+ 
+-    h, v_new, final_state = torch.ops.npu.npu_chunk_gated_delta_rule_fwd_h(
++    h, v_new, final_state = ascendc.npu_chunk_gated_delta_rule_fwd_h(
+         k,
+         w,
+         u,
+@@ -155,7 +155,7 @@ def flash_chunk_gated_delta_rule_fwd(
+         chunk_size=chunk_size,
+     )
+ 
+-    o = torch.ops.npu.npu_chunk_fwd_o(
++    o = ascendc.npu_chunk_fwd_o(
+         q, k, v_new, h, scale, g=g, cu_seqlens=cu_seqlens1, chunk_indices=chunk_indices, chunk_size=chunk_size
+     )
+ 
+@@ -253,11 +253,11 @@ def flash_chunk_gated_delta_rule_bwd(
+     g = g.transpose(1, 2).contiguous()
+     beta = beta.transpose(1, 2).contiguous().float()
+ 
+-    w, u = torch.ops.npu.npu_recompute_w_u_fwd(
++    w, u = ascendc.npu_recompute_w_u_fwd(
+         k, v, beta, A, chunk_size, g=g, gk=None, cu_seqlens=cu_seqlens1, chunk_indices=chunk_indices
+     )
+ 
+-    h, v_new, final_state = torch.ops.npu.npu_chunk_gated_delta_rule_fwd_h(
++    h, v_new, final_state = ascendc.npu_chunk_gated_delta_rule_fwd_h(
+         k,
+         w,
+         u,
+@@ -269,7 +269,7 @@ def flash_chunk_gated_delta_rule_bwd(
+         chunk_size=chunk_size,
+     )
+ 
+-    dv = torch.ops.npu.npu_chunk_bwd_dv_local(
++    dv = ascendc.npu_chunk_bwd_dv_local(
+         q,
+         k,
+         do,
+@@ -282,7 +282,7 @@ def flash_chunk_gated_delta_rule_bwd(
+         chunk_size=chunk_size,
+     )
+ 
+-    dh, dh0, dv = torch.ops.npu.npu_chunk_gated_delta_rule_bwd_dhu(
++    dh, dh0, dv = ascendc.npu_chunk_gated_delta_rule_bwd_dhu(
+         q,
+         k,
+         w,
+@@ -298,7 +298,7 @@ def flash_chunk_gated_delta_rule_bwd(
+         chunk_size=chunk_size,
+     )
+ 
+-    dq, dk, dw, dg = torch.ops.npu.npu_chunk_bwd_dqkwg(
++    dq, dk, dw, dg = ascendc.npu_chunk_bwd_dqkwg(
+         q, k, v_new, g, h, do, dh, dv, chunk_size, chunk_indices=chunk_indices, scale=scale, cu_seqlens=cu_seqlens1
+     )
+     # convert data layout: AscendC required format -> Triton format
+@@ -306,11 +306,11 @@ def flash_chunk_gated_delta_rule_bwd(
+     dk = dk.transpose(1, 2).contiguous()
+     dg = dg.transpose(1, 2).contiguous()
+ 
+-    dA = torch.ops.npu.npu_prepare_wy_repr_bwd_da(
++    dA = ascendc.npu_prepare_wy_repr_bwd_da(
+         k, v, beta, A, dw, dv, g, cu_seqlens=cu_seqlens1, chunk_indices=chunk_indices, chunk_size=chunk_size
+     )
+ 
+-    dk2, dv, db, dg2 = torch.ops.npu.npu_prepare_wy_repr_bwd_full(
++    dk2, dv, db, dg2 = ascendc.npu_prepare_wy_repr_bwd_full(
+         k,
+         v,
+         beta,
+@@ -485,7 +485,7 @@ def flash_gated_delta_rule(
+             cu_seqlens=cu_seqlens
+         )
+     """
+-    if fla_npu is None:
++    if ascendc is None:
+         raise ValueError(
+             "fla_npu is not installed. "
+             "Please ensure that the ascendc operators are successfully compiled and installed."
+diff --git a/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/gated_delta_net.py b/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/gated_delta_net.py
+index be36bd4..5acdaa0 100644
+--- a/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/gated_delta_net.py
++++ b/mindspeed_bridge/models/qwen_vl/modelling_qwen3_vl/gated_delta_net.py
+@@ -1,4 +1,5 @@
+ # Copyright (c) 2026, HUAWEI CORPORATION.  All rights reserved.
++import os
+ from typing import Any
+ 
+ 
+@@ -11,7 +12,16 @@ def gated_delta_net_init_wrapper(original_init):
+         # GDN, which manages context parallelism through pg_collection.cp.
+         kwargs.pop("cp_comm_type", None)
+         original_init(self, config, *args, **kwargs)
+-        if getattr(config, "use_ascend_gdn", False):
++        backend = os.environ.get("MINDSPEED_BRIDGE_GDN_BACKEND", "").strip().lower()
++        if not backend:
++            if getattr(config, "use_ascend_gdn", False):
++                backend = "ascendc"
++            elif getattr(config, "use_triton_gdn", False):
++                backend = "triton"
++            else:
++                backend = "torch"
++
++        if backend == "ascendc":
+             # Import lazily so checkpoint conversion and non-Ascend environments
+             # do not require MindSpeed-Ops or the optional fla_npu extension.
+             from mindspeed_bridge.models.qwen_vl.modelling_qwen3_vl.flash_gated_delta_rule import (
+@@ -19,18 +29,24 @@ def gated_delta_net_init_wrapper(original_init):
+             )
+ 
+             self.gated_delta_rule = flash_gated_delta_rule
+-        elif getattr(config, "use_triton_gdn", False):
++            if not getattr(patched_init, "_logged_ascend_gdn", False):
++                import logging
++                logging.getLogger(__name__).warning("Selected Ascend GDN from %s", __file__)
++                patched_init._logged_ascend_gdn = True
++        elif backend == "triton":
+             from mindspeed_bridge.models.qwen_vl.modelling_qwen3_vl.chunk_gated_delta_rule import (
+                 chunk_gated_delta_rule,
+             )
+ 
+             self.gated_delta_rule = chunk_gated_delta_rule
+-        else:
++        elif backend == "torch":
+             from mindspeed_bridge.models.qwen_vl.modelling_qwen3_vl.chunk_gated_delta_rule import (
+                 torch_chunk_gated_delta_rule,
+             )
+ 
+             self.gated_delta_rule = torch_chunk_gated_delta_rule
++        else:
++            raise ValueError(f"Invalid MINDSPEED_BRIDGE_GDN_BACKEND={backend!r}; expected ascendc, triton or torch")
+ 
+     return patched_init
+ 

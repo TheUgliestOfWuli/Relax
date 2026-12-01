@@ -609,13 +609,19 @@ def setup_model_and_optimizer(
     # which causes duplicate RoutingReplay registrations. Rebuild the list from
     # the actual model modules to remove stale (orphaned) entries.
     if Envs.ENABLE_ROUTING_REPLAY:
-        from relax.distributed.replay_manager.backend.megatron import RoutingReplay
+        from relax.distributed.replay_manager.backend.megatron import RoutingReplay, bind_decoder_router_replay
+
+        target_replays = None
+        if role == "actor" and args.use_rollout_routing_replay:
+            target_replays = bind_decoder_router_replay((_unwrap_module(chunk) for chunk in model), args.num_layers)
 
         active_replays = []
         for model_chunk in model:
             for module in model_chunk.modules():
                 if hasattr(module, "routing_replay") and module.routing_replay is not None:
                     active_replays.append(module.routing_replay)
+        if target_replays is not None and target_replays != active_replays:
+            raise RuntimeError("Active MoE replay queues do not match the bound decoder routers")
         RoutingReplay.all_routing_replays = active_replays
 
     _patch_gdn_cu_seqlens_validation()

@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import dataclasses
+import hashlib
 import re
 from argparse import Namespace
 from collections.abc import Collection, Iterator, Sequence
@@ -587,6 +588,25 @@ class BridgeConverter:
                 # schema (and SGLang's loader) store it as uint8.
                 named_tensors.append((hf_name + "_packed", tensor.view(torch.uint8)))
         return named_tensors
+
+    def frozen_ple_digest(self, name, backup):
+        """Fingerprint the frozen local EP rows in the actor's CPU backup."""
+        _, task = self._lookup_task(_normalize_global_name(name))
+        module = getattr(task, "megatron_module", None)
+        weight = getattr(module, "weight", None)
+        if (
+            getattr(module, "table_mode", None) != "device-ep"
+            or not isinstance(weight, torch.nn.Parameter)
+            or weight.requires_grad
+            or backup is None
+            or backup.device.type != "cpu"
+            or not backup.is_contiguous()
+            or backup.shape != weight.shape
+            or backup.dtype != weight.dtype
+        ):
+            return None
+        raw = backup.detach().view(torch.uint8).numpy()
+        return tuple(backup.shape), backup.dtype, hashlib.sha256(memoryview(raw)).digest()
 
     def iter_ple_shards(self, name: str, local_rows: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
         """Export a TP-sharded Qwen4Exp PLE table one HF shard at a time.

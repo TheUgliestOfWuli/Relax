@@ -112,3 +112,48 @@ def test_bridge_iterator_preserves_ple_shards_with_async_gather(async_mode: bool
         next(stream)
     assert async_calls == ([dense_names] if async_mode else [])
     assert sync_calls == ([] if async_mode else dense_names)
+
+
+def test_frozen_ple_reuse_seeds_locally_then_requires_all_ranks(monkeypatch):
+    from relax.backends.megatron.weight_update import hf_weight_iterator_bridge as bridge
+
+    name = "decoder.layers.1.ple.ple_embedding.weight"
+    iterator = SimpleNamespace(
+        _non_expert_buckets=[[SimpleNamespace(name=name)]],
+        _vanilla_key_map={name: "backup"},
+        _bridge_converter=SimpleNamespace(frozen_ple_digest=lambda name, backup: backup),
+    )
+    votes = []
+    remote_unchanged = True
+
+    def vote(tensor, *, op, group):
+        assert op == torch.distributed.ReduceOp.MIN
+        votes.append(tensor.item())
+        if not remote_unchanged:
+            tensor.zero_()
+
+    monkeypatch.setattr(bridge.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(bridge.dist, "all_reduce", vote)
+    monkeypatch.setattr(bridge, "get_gloo_group", lambda: None)
+    plan = bridge.HfWeightIteratorBridge.plan_frozen_ple_sync
+    skip, previous = plan(iterator, {"backup": b"first"}, None)
+    assert not skip and previous == {name: b"first"} and votes == []
+    assert plan(iterator, {"backup": b"first"}, previous)[0] == {name}
+    remote_unchanged = False
+    assert not plan(iterator, {"backup": b"first"}, previous)[0]
+    remote_unchanged = True
+    assert not plan(iterator, {"backup": b"changed"}, previous)[0]
+    assert not plan(iterator, {}, previous)[0]
+    assert not plan(iterator, {"backup": b"first"}, {})[0]
+    assert votes == [1, 1, 0, 0, 0]
+
+
+def test_frozen_ple_reuse_is_opt_in():
+    import argparse
+
+    from relax.utils.arguments import get_slime_extra_args_provider
+
+    parser = argparse.ArgumentParser()
+    get_slime_extra_args_provider()(parser)
+    assert parser.get_default("reuse_frozen_ple_weights") is False
+    assert parser.parse_known_args(["--reuse-frozen-ple-weights"])[0].reuse_frozen_ple_weights

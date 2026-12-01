@@ -97,6 +97,7 @@ def test_routed_update_publishes_version_only_after_all_loads(module, fail_load,
             events.append((_method, kw)) or {"success": True}
         )
     updater = object.__new__(module.UpdateWeightFromTensor)
+    updater._synced_ple = None
     updater._route_experts = True
     updater.args = SimpleNamespace(inference_recovery=mode != "disabled", colocate=True, hybrid=mode == "hybrid")
     updater._auto_expert_routing = automatic_bf16

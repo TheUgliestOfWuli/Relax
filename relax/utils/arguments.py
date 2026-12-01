@@ -1155,6 +1155,11 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
             )
             # update weight
             parser.add_argument(
+                "--reuse-frozen-ple-weights",
+                action="store_true",
+                help="Reuse unchanged frozen PLE tables across colocated Bridge weight updates.",
+            )
+            parser.add_argument(
                 "--update-weight-buffer-size",
                 type=int,
                 default=512 * 1024**2,

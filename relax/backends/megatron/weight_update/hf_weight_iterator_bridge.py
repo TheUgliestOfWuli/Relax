@@ -20,6 +20,7 @@ except ImportError:  # bridge <= 0.5.x
 
 from relax.utils import device as device_utils
 from relax.utils.device import device_module
+from relax.utils.distributed_utils import get_gloo_group
 from relax.utils.logging_utils import get_logger
 from relax.utils.megatron_peft_utils import (
     is_lora_adapter_mode,
@@ -402,11 +403,36 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 router.replicated_bytes,
             )
 
-    def get_hf_weight_chunks(self, megatron_local_weights):
+    def plan_frozen_ple_sync(self, weights, previous):
+        """Agree across all owners before skipping any shard assembly
+        collective."""
+        pending = {}
+        skip = set()
+        for bucket in self._non_expert_buckets:
+            for info in bucket:
+                name = info.name
+                if not name.endswith(_QWEN4EXP_PLE_TABLE_SUFFIX):
+                    continue
+                backup = weights.get(self._vanilla_key_map.get(name))
+                digest = self._bridge_converter.frozen_ple_digest(name, backup)
+                if digest is not None:
+                    pending[name] = digest
+                # All ranks start without a committed sync. Seed local digests during the full transfer.
+                if previous is not None:
+                    unchanged = digest is not None and previous.get(name) == digest
+                    vote = torch.tensor(int(unchanged), dtype=torch.int32, device="cpu")
+                    dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=get_gloo_group())
+                    if vote.item():
+                        skip.add(name)
+                if dist.get_rank() == 0:
+                    logger.info("[PLE sync] table=%s action=%s", name, "reuse" if name in skip else "full")
+        return skip, pending
+
+    def get_hf_weight_chunks(self, megatron_local_weights, *, skip_ple=frozenset()):
         if self._bf16_expert_buckets is not None:
             if self._packed_expert_sync:
                 yield from _chunk_with_mla_pairing(
-                    self._iter_hf_params(megatron_local_weights, include_experts=False),
+                    self._iter_hf_params(megatron_local_weights, include_experts=False, skip_ple=skip_ple),
                     chunk_size=self.args.update_weight_buffer_size,
                 )
                 # Yield each native projection/range immediately
@@ -414,21 +440,24 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
                 yield from self._iter_bf16_expert_chunks(megatron_local_weights)
                 return
             yield from _chunk_with_mla_pairing(
-                self._iter_bf16_expert_params(megatron_local_weights), chunk_size=self.args.update_weight_buffer_size
+                self._iter_bf16_expert_params(megatron_local_weights, skip_ple=skip_ple),
+                chunk_size=self.args.update_weight_buffer_size,
             )
             return
         if self._expert_router is not None:
             yield from self._iter_routed_expert_chunks(megatron_local_weights)
         yield from _chunk_with_mla_pairing(
-            self._iter_hf_params(megatron_local_weights, include_experts=self._expert_router is None),
+            self._iter_hf_params(
+                megatron_local_weights, include_experts=self._expert_router is None, skip_ple=skip_ple
+            ),
             chunk_size=self.args.update_weight_buffer_size,
         )
 
-    def _iter_bf16_expert_params(self, megatron_local_weights, *, include_non_experts=True):
+    def _iter_bf16_expert_params(self, megatron_local_weights, *, include_non_experts=True, skip_ple=frozenset()):
         # Preserve the current GDN and vision conversion; only expert ownership
         # and transport differ. ETP1 owners already hold complete expert tensors.
         if include_non_experts:
-            yield from self._iter_hf_params(megatron_local_weights, include_experts=False)
+            yield from self._iter_hf_params(megatron_local_weights, include_experts=False, skip_ple=skip_ple)
         for chunk in self._iter_bf16_expert_chunks(megatron_local_weights):
             yield from chunk
 
@@ -452,7 +481,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             yield gathered
             del gathered
 
-    def _iter_hf_params(self, megatron_local_weights, *, include_experts=True):
+    def _iter_hf_params(self, megatron_local_weights, *, include_experts=True, skip_ple=frozenset()):
         """Yield individual (name, tensor) pairs for all params.
 
         Expert weights: load → TP gather + convert (src_rank only) →
@@ -508,6 +537,10 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
 
         # --- Non-expert weights: original path ---
         for bucket_infos in self._non_expert_buckets:
+            if skip_ple:
+                bucket_infos = [info for info in bucket_infos if info.name not in skip_ple]
+                if not bucket_infos:
+                    continue
             t_b0 = time.monotonic()
             params = _load_and_broadcast(
                 bucket_infos, megatron_local_weights, self._vanilla_key_map, device, rank, merge_fn=merge_fn

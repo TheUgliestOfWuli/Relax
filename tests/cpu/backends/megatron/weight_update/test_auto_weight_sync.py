@@ -328,6 +328,8 @@ def test_pipeline_retains_both_chunks_until_submitted_readers_finish(monkeypatch
         pass
 
     updater = sync.UpdateWeightFromTensor.__new__(sync.UpdateWeightFromTensor)
+    updater._synced_ple = None
+    updater.args = SimpleNamespace(reuse_frozen_ple_weights=False)
     updater._route_experts = updater.lora_enabled = updater.lora_merge_mode = False
     updater.quantization_config = None
     updater.weight_version = 0

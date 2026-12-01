@@ -508,6 +508,27 @@ class RoutingReplay:
         values = self.channel.consume("replay_backward")
         return values.to(device=device_utils.make_current_torch_device(), dtype=torch.long)
 
+    def get_replay_topk(self, scores, topk, num_groups, group_topk, default_compute_topk, *, align_rows=False):
+        """Consume this layer's rollout decisions at Megatron's top-k call
+        site."""
+        stage = self.get_stage()
+        if stage in ("fallthrough", "record"):
+            probs, indices = default_compute_topk(scores, topk, num_groups=num_groups, group_topk=group_topk)
+            if stage == "record":
+                self.record(indices)
+            return probs, indices
+        if stage == "replay_forward":
+            indices = self.pop_forward()
+        elif stage == "replay_backward":
+            indices = self.pop_backward()
+        else:
+            raise ValueError(f"Unexpected routing replay stage {stage!r}")
+        if align_rows:
+            indices = _align_top_indices(indices, scores.shape[0])
+        if indices.shape != (scores.shape[0], topk):
+            raise ValueError(f"Invalid replay indices {indices.shape} for scores {scores.shape}, topk={topk}")
+        return scores.gather(1, indices), indices
+
     def clear(self):
         self.channel.clear()
 
@@ -569,31 +590,33 @@ def get_routing_replay_compute_topk(old_compute_topk):
         # ROUTING_REPLAY is None for routers that opt out of replay (e.g. MTP),
         # in which case we fall through to the original implementation.
         if Envs.ENABLE_ROUTING_REPLAY and ROUTING_REPLAY is not None:
-            routing_replay_stage = RoutingReplay.get_stage()
-            if routing_replay_stage == "fallthrough":
-                return old_compute_topk(scores, topk, num_groups=num_groups, group_topk=group_topk)
-            if routing_replay_stage == "record":
-                probs, top_indices = old_compute_topk(scores, topk, num_groups=num_groups, group_topk=group_topk)
-                ROUTING_REPLAY.record(top_indices)
-            elif routing_replay_stage == "replay_forward":
-                top_indices = ROUTING_REPLAY.pop_forward()
-                top_indices = _align_top_indices(top_indices, scores.shape[0])
-                assert top_indices.shape[1] == topk, (
-                    f"[{torch.distributed.get_rank()}] top_indices topk {top_indices.shape[1]} does not match expected topk {topk}"
-                )
-                probs = scores.gather(1, top_indices)
-            elif routing_replay_stage == "replay_backward":
-                top_indices = ROUTING_REPLAY.pop_backward()
-                top_indices = _align_top_indices(top_indices, scores.shape[0])
-                assert top_indices.shape[1] == topk, (
-                    f"top_indices topk {top_indices.shape[1]} does not match expected topk {topk}"
-                )
-                probs = scores.gather(1, top_indices)
-            return probs, top_indices
-        else:
-            return old_compute_topk(scores, topk, num_groups=num_groups, group_topk=group_topk)
+            return ROUTING_REPLAY.get_replay_topk(
+                scores, topk, num_groups, group_topk, old_compute_topk, align_rows=True
+            )
+        return old_compute_topk(scores, topk, num_groups=num_groups, group_topk=group_topk)
 
     return compute_topk
+
+
+def bind_decoder_router_replay(chunks, num_layers):
+    """Bind the native router callback on providers exposing their backbone MoE
+    routers."""
+    providers = [getattr(chunk, "iter_decoder_moe_routers", None) for chunk in chunks]
+    if all(provider is None for provider in providers):
+        return None
+    if not all(callable(provider) for provider in providers):
+        raise ValueError("Inconsistent decoder router providers across model chunks")
+    routers = [router for provider in providers for router in provider()]
+    layers = [router.layer_number for router in routers]
+    if len(set(layers)) != len(layers) or any(not 1 <= layer <= num_layers for layer in layers):
+        raise ValueError(f"Invalid global decoder router layers: {layers}")
+    for router in routers:
+        if router.router_replay is not None or getattr(router, "routing_replay", None) is not None:
+            raise RuntimeError(f"Replay already installed on decoder layer {router.layer_number}")
+    os.environ.setdefault("ROUTING_REPLAY_STAGE", "fallthrough")
+    for router in routers:
+        router.routing_replay = router.router_replay = RoutingReplay()
+    return [router.routing_replay for router in routers]
 
 
 def register_routing_replay(module):

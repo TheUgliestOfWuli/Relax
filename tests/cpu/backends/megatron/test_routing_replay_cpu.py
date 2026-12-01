@@ -183,3 +183,39 @@ def test_fill_routing_replay_cpu_int32_matches_legacy_int64_layout(
                         assert actual.dtype == torch.int32
                         assert actual.device.type == "cpu"
                         assert torch.equal(actual.to(torch.int64), expected)
+
+
+def test_native_decoder_topk_consumes_rollout_indices(monkeypatch):
+    from megatron.core.transformer.moe.moe_utils import topk_routing_with_score_function
+
+    from relax.distributed.replay_manager.backend import megatron as replay
+
+    monkeypatch.setattr(replay.RoutingReplay, "all_routing_replays", [])
+    monkeypatch.setenv("ROUTING_REPLAY_STAGE", "fallthrough")
+    monkeypatch.setattr(replay.device_utils, "make_current_torch_device", lambda: torch.device("cpu"))
+    router = SimpleNamespace(layer_number=1, router_replay=None)
+    chunk = SimpleNamespace(iter_decoder_moe_routers=lambda: [router])
+    assert replay.bind_decoder_router_replay([SimpleNamespace()], 1) is None
+    assert replay.bind_decoder_router_replay([chunk], 1) == [router.routing_replay]
+    assert router.routing_replay is router.router_replay
+
+    logits = torch.tensor([[5.0, 1.0, 2.0, 4.0], [0.0, 2.0, 8.0, 4.0]], requires_grad=True)
+    target = torch.tensor([[1, 2], [0, 1]])
+
+    def native_topk():
+        return topk_routing_with_score_function(
+            logits, 2, use_pre_softmax=True, dense_output=True, router_replay=router.router_replay
+        )
+
+    _, ordinary = native_topk()
+    assert torch.equal(ordinary, torch.tensor([[0, 3], [2, 3]]))
+    router.routing_replay.top_indices_list = [target.int()]
+    for stage in ("replay_forward", "replay_backward"):
+        replay.RoutingReplay.set_stage(stage)
+        probs, ids = native_topk()
+        torch.testing.assert_close(ids, target)
+        torch.testing.assert_close(probs, logits.softmax(dim=-1).gather(1, target))
+        probs.sum().backward()
+        assert logits.grad is not None
+        logits.grad = None
+    assert router.routing_replay.forward_index == router.routing_replay.backward_index == 1

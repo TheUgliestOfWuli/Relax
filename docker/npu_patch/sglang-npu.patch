@@ -4,11 +4,11 @@ Date: Fri, 20 Nov 2026 16:20:54 +0000
 Subject: [PATCH] fix(npu): keep Relax runtime compatibility on Qwen3.8 SGLang
 
 ---
- python/sglang/srt/entrypoints/http_server.py       |  2 +-
- .../npu/quantization/moe_methods.py                |  5 ++++-
- python/sglang/srt/utils/auth.py                    |  6 +++---
- .../sglang/srt/utils/torch_memory_saver_adapter.py |  8 ++++----
- 4 files changed, 12 insertions(+), 9 deletions(-)
+ python/sglang/srt/entrypoints/http_server.py                      | 2 +-
+ .../sglang/srt/hardware_backend/npu/quantization/moe_methods.py   | 3 ++-
+ python/sglang/srt/utils/auth.py                                   | 6 +++---
+ python/sglang/srt/utils/torch_memory_saver_adapter.py             | 8 ++++----
+ 4 files changed, 10 insertions(+), 9 deletions(-)
 
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
 index 4ab7804517..856ac451d1 100644
@@ -24,18 +24,16 @@ index 4ab7804517..856ac451d1 100644
      # collide, and colliding rids overwrite each other's detokenize state).
      rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
 diff --git a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
-index d75ad8891a..c9ac5dd999 100644
+index f0159d5d81..8156570d6f 100644
 --- a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
 +++ b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
-@@ -1000,7 +1000,10 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
-         self._validate_weight_prefix(layer, weight_prefix)
- 
-         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
--        weight.data = npu_format_cast(weight)
-+        # Unquant GMM consumes ND-contiguous expert weights.  The FRACTAL_NZ
-+        # re-layout corrupts the values read by the GMM2 raw-pointer path (the
-+        # same issue fixed by the removed NPU unquant format-cast hunk).
-+        weight.data = weight.data.contiguous()
+@@ -1033,7 +1033,8 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
+             # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+             release_mega_moe_stacked_weight(layer, weight_prefix)
+         else:
+-            weight.data = npu_format_cast(weight)
++            # The BF16 grouped-matmul fallback consumes ND-contiguous weights.
++            weight.data = weight.data.contiguous()
  
          if weight_prefix == "w13":
              self._set_moe_dispatch_dtype(layer, "bf16")

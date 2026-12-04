@@ -46,6 +46,17 @@ def _args(**overrides):
     return SimpleNamespace(**values)
 
 
+@pytest.mark.parametrize(("attn_dp_size", "enabled"), [(None, False), (1, False), (2, True)])
+def test_dp_attention_derived_from_attn_dp_size(sglang_arguments_module, attn_dp_size, enabled):
+    args = _args(sglang_attn_dp_size=attn_dp_size)
+    del args.sglang_enable_dp_attention
+
+    sglang_arguments_module.validate_args(args)
+
+    assert args.sglang_enable_dp_attention is enabled
+    assert args.router_dp_aware is enabled
+
+
 def test_dp_attention_enables_router_dp_aware_with_warning(sglang_arguments_module, monkeypatch):
     logger = Mock()
     monkeypatch.setattr(sglang_arguments_module, "logger", logger)

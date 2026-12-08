@@ -624,6 +624,32 @@ class BridgeConverter:
         finally:
             mapping.pp_group = pp_group
 
+    def iter_megamoe_experts(self, name: str, local_weights: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
+        """Export a packed Qwen4Exp projection from every EP rank's local weights."""
+        global_name, task = self._lookup_task(_normalize_global_name(name))
+        if task is None:
+            global_name, mapping = self._lookup_mapping(global_name)
+        else:
+            mapping = task.mapping
+        hf_name = getattr(mapping, "hf_param", None)
+        if not isinstance(hf_name, str) or not hf_name.endswith((".experts.gate_up_proj", ".experts.down_proj")):
+            raise ValueError(f"No MegaMoE packed expert mapping for {global_name}")
+        export = mapping.megatron_to_hf(local_weights, task.megatron_module if task is not None else None)
+
+        prefix, projection = hf_name.rsplit(".", 1)
+        local_experts = local_weights.shape[0]
+        # Every EP rank consumes the same blocks on the live EP group. Numbered HF keys
+        # let SGLang load each expert without materializing the full stacked projection.
+        for local_id, block in export.blocks():
+            for ep_rank, weight in enumerate(block.unbind(0)):
+                expert_prefix = f"{prefix}.{ep_rank * local_experts + local_id}"
+                if projection == "gate_up_proj":
+                    gate, up = weight.chunk(2, dim=-2)
+                    yield f"{expert_prefix}.gate_proj.weight", gate
+                    yield f"{expert_prefix}.up_proj.weight", up
+                else:
+                    yield f"{expert_prefix}.down_proj.weight", weight
+
     def convert(self, name: str, param: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
         """Convert a single TP/EP-gathered parameter to HF format.
 

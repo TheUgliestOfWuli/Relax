@@ -589,3 +589,87 @@ index 3925f8bd8..9dc45bbd9 100644
      return output
  
  
+diff --git a/megatron/core/dist_checkpointing/strategies/common.py b/megatron/core/dist_checkpointing/strategies/common.py
+index 3fdab41..6b8df42 100644
+--- a/megatron/core/dist_checkpointing/strategies/common.py
++++ b/megatron/core/dist_checkpointing/strategies/common.py
+@@ -39,12 +39,13 @@ def load_common(checkpoint_dir: str):
+         StateDict: state dict with non-sharded objects from the checkpoint
+     """
+     load_path = os.path.join(checkpoint_dir, COMMON_STATE_FNAME)
++    # Trusted training checkpoints include non-tensor state such as argparse.Namespace.
+     try:
+         if MultiStorageClientFeature.is_enabled():
+             msc = MultiStorageClientFeature.import_package()
+-            return msc.torch.load(load_path, map_location='cpu')
++            return msc.torch.load(load_path, map_location='cpu', weights_only=False)
+         else:
+-            return torch.load(load_path, map_location='cpu')
++            return torch.load(load_path, map_location='cpu', weights_only=False)
+     except FileNotFoundError as e:
+         err_msg = f'Common file {load_path} does not exist'
+         if MultiStorageClientFeature.is_enabled():
+diff --git a/megatron/core/dist_checkpointing/strategies/torch.py b/megatron/core/dist_checkpointing/strategies/torch.py
+index 31782ac..ffe1cb0 100644
+--- a/megatron/core/dist_checkpointing/strategies/torch.py
++++ b/megatron/core/dist_checkpointing/strategies/torch.py
+@@ -501,6 +501,9 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
+     def _validate_global_shapes(self, metadata, sharded_tensors):
+         for sh_ten in sharded_tensors:
+             if sh_ten.key not in metadata.state_dict_metadata:
++                if self.allow_partial_load:
++                    logger.warning("Skipping tensor missing from checkpoint: %s", sh_ten.key)
++                    continue
+                 raise KeyError(
+                     f"{sh_ten.key} from model not in state dict:"
+                     f" {sorted(metadata.state_dict_metadata.keys())}"
+@@ -529,6 +532,7 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
+         metadata_with_sizes = [
+             (tensor_metadata[key], tensor_metadata[key].size, sharded_tensor)
+             for key, sharded_tensor in self.allow_shape_mismatch_sharded_tensors.items()
++            if key in tensor_metadata or not self.allow_partial_load
+         ]
+         try:
+             # Temporarily set sizes to expected shapes
+@@ -897,6 +901,7 @@ class TorchDistLoadShardedStrategy:
+             planner=MCoreLoadPlanner(
+                 shapes_validation_sharded_tensors=flexible_shape_sharded_tensors,
+                 allow_shape_mismatch_sharded_tensors=allow_shape_mismatch_sharded_tensors,
++                allow_partial_load=True,
+                 flatten_state_dict=False,
+                 flatten_sharded_tensors=False,
+             ),
+diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
+index ca004bd..0b565c4 100644
+--- a/megatron/core/transformer/moe/moe_utils.py
++++ b/megatron/core/transformer/moe/moe_utils.py
+@@ -786,6 +786,12 @@ def topk_routing_with_score_function(
+                 scores, topk, num_groups, group_topk, _compute_topk
+             )
+
++    import os
++    if os.environ.get("ENABLE_ROUTING_REPLAY") == "1":
++        from relax.distributed.replay_manager.backend.megatron import get_routing_replay_compute_topk
++
++        compute_topk = get_routing_replay_compute_topk(compute_topk)
++
+     # Precision notes:
+     # - Logits are converted to fp32 for score functions.
+     # - All the intermediate calculations are in fp32.
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+index 235a616..49585f0 100644
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -217,6 +217,12 @@ class TopKRouter(Router):
+         if self.config.moe_enable_routing_replay:
+             self.router_replay = RouterReplay()
+
++        import os
++        if os.environ.get("ENABLE_ROUTING_REPLAY") == "1":
++            from relax.distributed.replay_manager.backend.megatron import register_routing_replay
++
++            register_routing_replay(self)
++
+     def _maintain_float32_expert_bias(self):
+         """
+         Maintain the expert bias in float32.

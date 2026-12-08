@@ -1,16 +1,21 @@
 From 4d70b90e53d04e6870382f5c99188f6795f2d550 Mon Sep 17 00:00:00 2001
 From: Relax <relax@example.com>
 Date: Tue, 24 Nov 2026 16:08:42 +0800
-Subject: [PATCH] fix(torch_memory_saver): forward NPU graph kwargs and release
- pool memory
+Subject: [PATCH] fix(npu): support graph capture and isolate Lightning Indexer by role
 
 SGLang's NPU graph backend passes auto_dispatch_capture through
 TorchMemorySaver.cuda_graph. Accept and forward extra kwargs to
 torch.npu.graph so graph capture works, and release the pool's device
 memory with empty_cache() after _npu_releasePool.
+
+Use QWEN38_RL_ROLE to keep the bundled Lightning Indexer vendor out of
+training workers so they resolve the CANN implementation. Give rollout
+workers a separate JIT cache for their bundled implementation. Leave
+workers without a role unchanged.
 ---
- .../python/torch_memory_saver/entrypoint.py            | 10 +++++++++-
- 1 file changed, 9 insertions(+), 1 deletion(-)
+ .../torch_memory_saver/entrypoint.py      |  9 ++++++++-
+ python/sgl_kernel_npu/sgl_kernel_npu/__init__.py | 23 +++++++++++++++++++++++
+ 2 files changed, 31 insertions(+), 1 deletion(-)
 
 diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 index b14c561..4116363 100644
@@ -51,4 +56,37 @@ index b14c561..4116363 100644
          ):
              with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
                  yield
+diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+--- a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
++++ b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+@@ -31,6 +31,29 @@
+             raise RuntimeError("Missing bundled third-party vendor: " + str(_vendor))
+         _vendors.append(str(_vendor))
+     _opp_paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
++    # The bundled and toolkit builders both cache lightning_indexer.so.
++    # Use a sibling: MindSpeed can remove its whole build directory on startup.
++    if os.environ.get("QWEN38_RL_ROLE") == "rollout":
++        _root = pathlib.Path(
++            os.environ.get("TORCH_EXTENSIONS_DIR") or "~/.cache/torch_extensions"
++        ).expanduser()
++        if _root.name and not _root.name.endswith("_sgl_rollout"):
++            os.environ["TORCH_EXTENSIONS_DIR"] = str(_root.with_name(_root.name + "_sgl_rollout"))
++    # Training uses the toolkit's LightningIndexerV2 and its matching metadata.
++    # Do this before the first ACLNN resolution, including paths inherited from a parent.
++    if os.environ.get("QWEN38_RL_ROLE") == "train":
++        _excluded = {
++            entry["vendor_directory"]
++            for entry in _manifest.get("third_party", [])
++            if "lightning_indexer_v2" in entry.get("ops", ())
++        }
++        _vendors = [p for p in _vendors if pathlib.Path(p).name not in _excluded]
++        _opp_paths = [p for p in _opp_paths if pathlib.Path(p).name not in _excluded]
++        if _excluded and "LD_LIBRARY_PATH" in os.environ:
++            _libs = os.environ["LD_LIBRARY_PATH"].split(os.pathsep)
++            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(
++                p for p in _libs if pathlib.Path(p).parent.parent.name not in _excluded
++            )
+     os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
+         list(dict.fromkeys(_vendors + [path for path in _opp_paths if path]))
+     )
 2.33.0

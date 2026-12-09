@@ -1,0 +1,1 @@
+run-qwen4-35B-A3B-mtp-16xnpu-sft.sh

@@ -6,14 +6,20 @@ import asyncio
 import json
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Integral
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 import torch
 
-from relax.engine.sft.dataset.chat_template import render_to_text, render_with_loss_mask
+from relax.engine.sft.dataset.chat_template import (
+    _merge_per_sample_kwargs,
+    make_qwen4_chat_encoder,
+    qwen4_chat_messages,
+    render_to_text,
+    render_with_loss_mask,
+)
 from relax.engine.sft.dataset.cpt import build_cpt_sample, mask_cpt_media_tokens, render_cpt, truncate_qwen3_5_cpt
 from relax.engine.sft.dataset.image_transport import ImageReferenceTransport
 from relax.engine.sft.dataset.multimodal import (
@@ -22,6 +28,7 @@ from relax.engine.sft.dataset.multimodal import (
     preprocess_multimodal_async,
     take_preprocess_stats,
 )
+from relax.engine.sft.dataset.raw_text import raw_text_concat_enabled
 from relax.engine.sft.dataset.sample import CanonicalMessage, CanonicalSample
 from relax.utils.data.data_utils import (
     build_messages,
@@ -630,6 +637,9 @@ class SFTStreamingDataset:
                 raise ValueError("CPT capacity must be >= 2")
         self.path = path
         self.tokenizer = tokenizer
+        self._qwen4_encoder = (
+            make_qwen4_chat_encoder(tokenizer) if training_mode == "sft" and task_type == "causal_lm" else None
+        )
         self.processor_pool = processor_pool
         self.capacity = capacity
         self.prompt_key = prompt_key
@@ -816,6 +826,8 @@ class SFTStreamingDataset:
             row = self.reader[idx]
         if self.training_mode == "cpt" and self.cpt_template != "multimodal":
             return build_cpt_sample(row, prompt_key=self.prompt_key, source_name=self.source_name, row_index=idx)
+        if self._qwen4_encoder is not None:
+            row = self._prepare_qwen4_sft_row(row)
         return _build_canonical_sample_from_row(
             row,
             row_index=idx,
@@ -1072,6 +1084,30 @@ class SFTStreamingDataset:
             return None
         return self._build_processed(rendered, prompt_ids, mm_inputs)
 
+    def _prepare_qwen4_sft_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        # Arrow fills missing fields in a mixed struct/list column with null.
+        if "message_loss_mask" in row and row["message_loss_mask"] is None:
+            row = {k: v for k, v in row.items() if k != "message_loss_mask"}
+        prompt = row.get(self.prompt_key)
+        if isinstance(prompt, list):
+            flags = ("learn", "loss")
+            if any(isinstance(m, dict) and any(k in m and m[k] is None for k in flags) for m in prompt):
+                messages = [
+                    {k: v for k, v in m.items() if k not in flags or v is not None} if isinstance(m, dict) else m
+                    for m in prompt
+                ]
+                row = {**row, self.prompt_key: messages}
+        image_key = (self.multimodal_keys or {}).get("image")
+        images = row.get(image_key) if image_key else None
+        if images is not None:
+            if not isinstance(images, (list, tuple)):
+                images = [images]
+                row = {**row, image_key: images}
+            if images and self.label_key and isinstance(prompt, str) and "<image>" not in prompt:
+                # A flat VQA row has one user turn, so unmarked images belong to its question.
+                row = {**row, self.prompt_key: "<image>\n" * len(images) + prompt}
+        return row
+
     def _render_one(self, idx: int) -> "_RenderedSample | None":
         if self.tokenizer is None:
             raise RuntimeError("SFTStreamingDataset: tokenizer is required for _render_one")
@@ -1084,6 +1120,7 @@ class SFTStreamingDataset:
             logger.warning(f"SFTStreamingDataset[invalid-multimodal=skip]: {exc} Skipping.")
             return None
         cpt_rendered_text = None
+        native_qwen4 = self._qwen4_encoder is not None and not raw_text_concat_enabled()
         if self.training_mode == "cpt" and self.cpt_template == "multimodal":
             # Generation-only prefixes must never become CPT targets.
             effective_kwargs = {
@@ -1109,7 +1146,24 @@ class SFTStreamingDataset:
                 last_turn_only=self.loss_last_turn_only,
                 ignore_empty_think=self.loss_ignore_empty_think,
                 mask_reasoning=self.loss_mask_reasoning,
+                task_type=self.task_type,
             )
+            if native_qwen4:
+                if self.require_response and not short_mask.any():
+                    raise ValueError(f"Qwen4 SFT row {sample.metadata['row_index']} has no supervised assistant tokens")
+                if has_multimodal_content(sample) and any(m.role == "tool" for m in sample.messages):
+                    # Tool results and their media must follow the native encoder's call-ID order.
+                    options = _merge_per_sample_kwargs(sample, self.apply_chat_template_kwargs)
+                    ordered = self._qwen4_encoder.normalize_messages(
+                        qwen4_chat_messages(sample), preserve_thinking=options.get("preserve_thinking", True)
+                    )
+                    media = collect_message_multimodal_data(ordered)
+                    sample = replace(
+                        sample,
+                        images=media["image"] or None,
+                        videos=media["video"] or None,
+                        audios=media["audio"] or None,
+                    )
         n = int(short_ids.shape[0])
         effective_n = n + 1 if self.task_type == "seq_cls" else n
         if self.capacity is not None and effective_n > self.capacity and self._oversize_strategy == "skip":
@@ -1122,7 +1176,14 @@ class SFTStreamingDataset:
         processor_kwargs = None
         image_refs, image_fallback = self._image_transport.capture(sample.images, idx, self.source_name)
         if has_multimodal_content(sample):
-            if is_kimi_k3_tokenizer(self.tokenizer):
+            if native_qwen4:
+                # Preserve literal control-token text; let the processor expand only real image placeholders.
+                processor_kwargs = {
+                    "input_ids": short_ids.tolist(),
+                    "return_tensors": "pt",
+                    "return_mm_token_type_ids": False,
+                }
+            elif is_kimi_k3_tokenizer(self.tokenizer):
                 # Image dimensions are only known inside the processor worker.
                 # K3 must encode its original segments after those prompts are
                 # available; a rendered string would lose literal-token safety.

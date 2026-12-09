@@ -1008,6 +1008,67 @@ def _resolve_sft_template_kwargs(
     )
 
 
+def make_qwen4_chat_encoder(tokenizer):
+    """Use the native encoder from this tokenizer's own template implementation."""
+    template = getattr(type(tokenizer), "apply_chat_template", None)
+    namespace = getattr(template, "__globals__", {})
+    encoder = namespace.get("Qwen4ChatEncoder") if isinstance(namespace, dict) else None
+    if callable(encoder) and callable(getattr(tokenizer, "tokenize_segment", None)):
+        return encoder(tokenizer)
+    return None
+
+
+def qwen4_chat_messages(sample: CanonicalSample) -> list[dict[str, Any]]:
+    messages = _to_chat_messages(sample)
+    for message in messages:
+        if message["role"] == "function_call":
+            message["role"] = "assistant"
+    return messages
+
+
+def _render_qwen4_with_loss_mask(
+    sample: CanonicalSample,
+    encoder,
+    *,
+    apply_chat_template_kwargs: dict | None,
+    last_turn_only: bool,
+    ignore_empty_think: bool,
+    mask_reasoning: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    messages = qwen4_chat_messages(sample)
+    selected = _last_round_learn_indices(sample) if last_turn_only else None
+    assistant_learn = []
+    for i, (message, canonical) in enumerate(zip(messages, sample.messages, strict=True)):
+        if message["role"] == "assistant":
+            assistant_learn.append(canonical.learn and (selected is None or i in selected))
+        elif canonical.learn:
+            raise ValueError(f"Qwen4 SFT does not support explicit supervision on role {canonical.role!r}")
+    options = _merge_per_sample_kwargs(sample, apply_chat_template_kwargs)
+    if options.pop("add_generation_prompt", False):
+        raise ValueError("A Qwen4 SFT training sample cannot append a generation prompt")
+    segments = encoder.encode(messages, tools=sample.tools, add_generation_prompt=False, **options)
+    if mask_reasoning or ignore_empty_think or not all(assistant_learn):
+        turn = -1
+        previous = None
+        for part in segments:
+            if part.tag == "asst/role" and part.text == "<|im_start|>assistant\n":
+                turn += 1
+            if part.trainable:
+                if not 0 <= turn < len(assistant_learn):
+                    raise ValueError("Unexpected Qwen4 trainable segment outside an assistant turn")
+                empty_think = (
+                    ignore_empty_think and part.allow_special and previous is not None
+                    and previous.tag == "asst/think" and previous.allow_special
+                )
+                skip_think = part.tag == "asst/think" and (mask_reasoning or empty_think)
+                part.trainable = assistant_learn[turn] and not skip_think
+            previous = part
+        if turn + 1 != len(assistant_learn):
+            raise ValueError("Qwen4 encoder assistant turns do not match the input conversation")
+    ids, labels = encoder.to_tokens_and_labels(segments)
+    return torch.tensor(ids, dtype=torch.long), torch.tensor(labels).ne(-100).long()
+
+
 def render_with_loss_mask(
     sample: CanonicalSample,
     *,
@@ -1016,10 +1077,12 @@ def render_with_loss_mask(
     last_turn_only: bool = False,
     ignore_empty_think: bool = False,
     mask_reasoning: bool = False,
+    task_type: str = "causal_lm",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Render a single sample.
 
-    Returns 1D `(input_ids, loss_mask)` int64 tensors.
+    Returns 1D `(input_ids, loss_mask)` int64 tensors. Qwen4 causal LM samples
+    use the checkpoint encoder, preserving literal thinking tags in message content.
 
     ``apply_chat_template_kwargs`` is forwarded to
     ``tokenizer.apply_chat_template`` so callers can pass e.g.
@@ -1049,6 +1112,17 @@ def render_with_loss_mask(
         if mask_reasoning:
             raise ValueError("Reasoning masking is unsupported with raw-text concatenation")
         return _render_raw_text_concat(sample, tokenizer=tokenizer)
+    if task_type == "causal_lm":
+        encoder = make_qwen4_chat_encoder(tokenizer)
+        if encoder is not None:
+            return _render_qwen4_with_loss_mask(
+                sample,
+                encoder,
+                apply_chat_template_kwargs=apply_chat_template_kwargs,
+                last_turn_only=last_turn_only,
+                ignore_empty_think=ignore_empty_think,
+                mask_reasoning=mask_reasoning,
+            )
     if is_kimi_k3_tokenizer(tokenizer):
         if mask_reasoning:
             raise ValueError("Reasoning masking is not implemented for the Kimi K3 encoder")

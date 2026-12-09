@@ -5,6 +5,7 @@
 import re
 from typing import Any
 
+from relax.utils import device as device_utils
 from relax.utils.logging_utils import get_logger
 
 
@@ -36,7 +37,7 @@ def _qwen38_indexer_pairs(length: int, budget: int, ratio: int) -> int:
 def _estimate_qwen38_flops(
     config: Any, tokens_sum: int, batch_seqlens: list[int], delta_time: float, **kwargs: Any
 ) -> float:
-    """Useful FLOPs for Qwen3.8 with a frozen indexer.
+    """Useful FLOPs for Qwen3.8 and Qwen4 with a frozen indexer.
 
     Includes language fwd/bwd, frozen auxiliary forwards and PLE conv input
     gradients. PLE projections/norms/conv may be all frozen or all trainable.
@@ -58,8 +59,12 @@ def _estimate_qwen38_flops(
     # Match real PLE parameter suffixes rather than a nonexistent module weight.
     # Only layer-independent, uniform policies are audited here; partial freezes
     # must not silently inherit the FLOPs of a fully frozen/trainable PLE branch.
+    # MindSpeed-Bridge places the n-gram weight directly under layer.ple.ple_embedding.
+    released_qwen4 = getattr(config, "model_type", None) in ("qwen4_moe", "qwen4_moe_text")
+    npu_qwen4 = released_qwen4 and device_utils.is_npu_available
+    ple_module = "ple" if npu_qwen4 else "per_layer_embedding"
     ple_parameters = (
-        "ple_embedding.ngram_embedding.weight",
+        "ple_embedding.weight" if npu_qwen4 else "ple_embedding.ngram_embedding.weight",
         "key_proj.weight",
         "value_proj.weight",
         "norm_key.weight",
@@ -67,18 +72,23 @@ def _estimate_qwen38_flops(
         "norm_conv.weight",
         "conv1d.weight",
     )
+    ple_reference = f"decoder.layers.0.{ple_module}" if npu_qwen4 else ple_module
     frozen_ple = [
-        any(re.search(pattern, f"per_layer_embedding.{name}") for pattern in patterns) for name in ple_parameters
+        any(re.search(pattern, f"{ple_reference}.{name}") for pattern in patterns) for name in ple_parameters
     ]
     train_ple_branch = not any(frozen_ple[1:])
     images = kwargs.get("images_seqlens") or []
     frozen_vision = bool(kwargs.get("freeze_vision_model", False))
     frozen_vision_projection = bool(kwargs.get("freeze_vision_projection", False))
+    if npu_qwen4:
+        # The NPU vision_model owns the merger. The MTP recipe freezes both by name.
+        frozen_vision |= any(pattern in ("vision_model", r"(^|\.)vision_model\.") for pattern in patterns)
+        frozen_vision_projection |= frozen_vision
     text = getattr(config, "text_config", config)
     # Layer indices can be PP-local. Reject prefix/layer-specific exceptions to
     # the suffix policy for either the text or VL model's parameter names.
     uniform_ple_policy = all(
-        any(re.search(pattern, f"{prefix}decoder.layers.{layer}.per_layer_embedding.{name}") for pattern in patterns)
+        any(re.search(pattern, f"{prefix}decoder.layers.{layer}.{ple_module}.{name}") for pattern in patterns)
         == frozen
         for prefix in ("", "language_model.")
         for layer in range(text.num_hidden_layers)
@@ -89,6 +99,7 @@ def _estimate_qwen38_flops(
     if kwargs.get("enable_mtp_training", False):
         mtp = getattr(text, "mtp", None)
         mtp_types = mtp.get("layer_types") if isinstance(mtp, dict) else getattr(mtp, "layer_types", None)
+        mtp_types = getattr(text, "mtp_layer_types", None) or mtp_types
         detach_paths = kwargs.get("mtp_detach_paths", ("embedding", "backbone", "lm-head"))
         if detach_paths in ("none", ("none",), ["none"]):
             detach_paths = ()
@@ -102,7 +113,7 @@ def _estimate_qwen38_flops(
         if (
             kwargs.get("mtp_num_layers") != 1
             or not valid_detach_paths
-            or mtp_types not in (["full_attention"], ["qwen_sparse_attention"])
+            or mtp_types not in (["full_attention"], ["qwen_sparse_attention"], ["indexed_attention"])
             or not frozen_mtp_indexer
             or kwargs.get("mtp_only_training", False)
         ):
@@ -128,8 +139,8 @@ def _estimate_qwen38_flops(
         return 0.0
     hidden, layers = text.hidden_size, text.num_hidden_layers + mtp_layers
     linear_layers = text.layer_types.count("linear_attention")
-    # Qwen4ExpTextConfig rewrites the checkpoint's full_attention labels.
-    qsa_layers = sum(layer in {"full_attention", "qwen_sparse_attention"} for layer in text.layer_types) + mtp_layers
+    qsa_types = {"full_attention", "qwen_sparse_attention", "indexed_attention"}
+    qsa_layers = sum(layer in qsa_types for layer in text.layer_types) + mtp_layers
     budget, ratio = text.indexer_budget, text.indexer_compress_ratio
     if budget <= 0 or ratio <= 0 or budget % ratio:
         raise ValueError(

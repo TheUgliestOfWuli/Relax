@@ -7,6 +7,7 @@ This module implements a simplified manager for genRM engines, built on top of
 onload/offload) with GenRM-specific placement and engine wiring.
 """
 
+import json
 import logging
 
 import ray
@@ -15,6 +16,7 @@ from relax.backends.sglang.sglang_engine import GenRMEngine
 from relax.core.node_group_affinity import with_control_plane_affinity
 from relax.distributed.ray.multi_engine_manager import MultiEngineManager, _is_engine_dead  # noqa: F401
 from relax.distributed.ray.utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST, Lock
+from relax.utils.env import Envs
 from relax.utils.http_utils import init_http_client
 from relax.utils.logging_utils import get_logger
 
@@ -131,6 +133,20 @@ class GenRMManager(MultiEngineManager):
             # custom_all_reduce.cuh:37: CUDA error: invalid argument during CUDA graph capture.
             "SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2": "0",
         }
+        # Pass options to engine actors only, never to the training or rollout process.
+        if raw := Envs.RELAX_GENRM_EXTRA_ENV_VARS:
+            extra = json.loads(raw)
+            if not isinstance(extra, dict) or not all(
+                isinstance(value, str)
+                and key.isidentifier()
+                and (
+                    key.startswith(("SGLANG_", "DEEPEP_", "HCCL_"))
+                    or key in {"STREAMS_PER_DEVICE", "TASK_QUEUE_ENABLE", "TORCH_EXTENSIONS_DIR"}
+                )
+                for key, value in extra.items()
+            ):
+                raise ValueError("RELAX_GENRM_EXTRA_ENV_VARS requires a JSON object of engine environment strings")
+            env_vars.update(extra)
         if getattr(self.args, "fp16", False):
             env_vars["SGLANG_MAMBA_CONV_DTYPE"] = "float16"
         return env_vars

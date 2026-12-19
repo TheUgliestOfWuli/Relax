@@ -1,16 +1,17 @@
 From c06dbe22b2cb57cc2fbf1ce9d0d176bad5696eea Mon Sep 17 00:00:00 2001
 From: Relax <relax@example.com>
 Date: Tue, 24 Nov 2026 16:08:42 +0800
-Subject: [PATCH] fix(npu): forward graph arguments and support Ascend910_9392
- in DeepEP
+Subject: [PATCH] fix(npu): support 910C DeepEP and isolate the Lightning Indexer
 
-Pass extra graph capture arguments through TorchMemorySaver to
-torch.npu.graph. Accept Ascend910_9392 for full and DeepEP builds
-and pass the requested SoC to CMake.
+Pass the requested SoC and graph capture arguments through to the
+runtime. Avoid double-freeing paused allocations and select the
+training or rollout indexer by role.
 ---
- build.sh                                                 | 7 ++++---
- .../python/torch_memory_saver/entrypoint.py              | 9 ++++++++-
- 2 files changed, 12 insertions(+), 4 deletions(-)
+ build.sh                                           |    7 +++---
+ contrib/torch_memory_saver/csrc/core.cpp           |   22 +++++++++++++++----
+ .../python/torch_memory_saver/entrypoint.py        |    9 +++++++-
+ python/sgl_kernel_npu/sgl_kernel_npu/__init__.py   |   23 ++++++++++++++++++++
+ 4 files changed, 52 insertions(+), 9 deletions(-)
 
 diff --git a/build.sh b/build.sh
 index b5e84e3..e4c4a21 100755
@@ -47,6 +48,63 @@ index b5e84e3..e4c4a21 100755
              ;;
          all )
              if [[ "$SOC_VERSION" == "Ascend950" ]]; then
+diff --git a/contrib/torch_memory_saver/csrc/core.cpp b/contrib/torch_memory_saver/csrc/core.cpp
+index 4551b8d..5db6786 100644
+--- a/contrib/torch_memory_saver/csrc/core.cpp
++++ b/contrib/torch_memory_saver/csrc/core.cpp
+@@ -46,10 +46,14 @@ aclError TorchMemorySaver::free(void *ptr) {
+   static constexpr int32_t kSyncTimeoutMs = 3000;
+   int ret = aclrtSynchronizeDeviceWithTimeout(kSyncTimeoutMs);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtSynchronizeDeviceWithTimeout failed.");
+-  ret = aclrtUnmapMem(ptr);
+-  SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
+-  ret = aclrtFreePhysical(metadata.allocHandle);
+-  SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
++  // A cached block may be evicted while paused. Its VA and CPU backup
++  // still belong to us, but pause() already released the physical memory.
++  if (metadata.allocHandle != nullptr) {
++    ret = aclrtUnmapMem(ptr);
++    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
++    ret = aclrtFreePhysical(metadata.allocHandle);
++    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
++  }
+   ret = aclrtReleaseMemAddress(ptr);
+   SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtReleaseMemAddress failed.");
+
+@@ -78,6 +82,9 @@ void TorchMemorySaver::pause(const std::string &tag) {
+       continue;
+     }
+
++    if (metadata.allocHandle == nullptr) {
++      continue;
++    }
+     if (metadata.enable_cpu_backup) {
+       if (nullptr == metadata.cpu_backup) {
+         aclrtMallocHost(&metadata.cpu_backup, metadata.size);
+@@ -92,6 +99,7 @@ void TorchMemorySaver::pause(const std::string &tag) {
+     SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtUnmapMem failed.");
+     ret = aclrtFreePhysical(metadata.allocHandle);
+     SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtFreePhysical failed.");
++    metadata.allocHandle = nullptr;
+
+ #ifdef TMS_DEBUG_LOG
+     std::cout << "[torch_memory_saver.cpp] TorchMemorySaver.pause"
+@@ -117,10 +125,14 @@ void TorchMemorySaver::resume(const std::string &tag) {
+       continue;
+     }
+
++    if (metadata.allocHandle != nullptr) {
++      continue;
++    }
+     aclrtDrvMemHandle newAllocHandle;
+     CANNUtils::cann_mem_create(&newAllocHandle, metadata.size, metadata.device);
+
+-    aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
++    const aclError ret = aclrtMapMem(ptr, metadata.size, 0, newAllocHandle, 0);
++    SIMPLE_CHECK(ret == ACL_SUCCESS, "aclrtMapMem failed during resume.");
+
+     if (metadata.enable_cpu_backup) {
+       SIMPLE_CHECK(metadata.cpu_backup != nullptr,
 diff --git a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py b/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
 index b14c561..249d0bb 100644
 --- a/contrib/torch_memory_saver/python/torch_memory_saver/entrypoint.py
@@ -86,3 +144,37 @@ index b14c561..249d0bb 100644
          ):
              with self._with_region_config(tag=tag, enable_cpu_backup=enable_cpu_backup):
                  yield
+diff --git a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+--- a/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
++++ b/python/sgl_kernel_npu/sgl_kernel_npu/__init__.py
+@@ -31,6 +31,29 @@
+             raise RuntimeError("Missing bundled third-party vendor: " + str(_vendor))
+         _vendors.append(str(_vendor))
+     _opp_paths = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
++    # The bundled and toolkit builders both cache lightning_indexer.so.
++    # Use a sibling: MindSpeed can remove its whole build directory on startup.
++    if os.environ.get("QWEN38_RL_ROLE") == "rollout":
++        _root = pathlib.Path(
++            os.environ.get("TORCH_EXTENSIONS_DIR") or "~/.cache/torch_extensions"
++        ).expanduser()
++        if _root.name and not _root.name.endswith("_sgl_rollout"):
++            os.environ["TORCH_EXTENSIONS_DIR"] = str(_root.with_name(_root.name + "_sgl_rollout"))
++    # Training uses the toolkit's LightningIndexerV2 and its matching metadata.
++    # Do this before the first ACLNN resolution, including paths inherited from a parent.
++    if os.environ.get("QWEN38_RL_ROLE") == "train":
++        _excluded = {
++            entry["vendor_directory"]
++            for entry in _manifest.get("third_party", [])
++            if "lightning_indexer_v2" in entry.get("ops", ())
++        }
++        _vendors = [p for p in _vendors if pathlib.Path(p).name not in _excluded]
++        _opp_paths = [p for p in _opp_paths if pathlib.Path(p).name not in _excluded]
++        if _excluded and "LD_LIBRARY_PATH" in os.environ:
++            _libs = os.environ["LD_LIBRARY_PATH"].split(os.pathsep)
++            os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(
++                p for p in _libs if pathlib.Path(p).parent.parent.name not in _excluded
++            )
+     os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(
+         list(dict.fromkeys(_vendors + [path for path in _opp_paths if path]))
+     )
+2.33.0

@@ -90,13 +90,14 @@ def test_router_dp_aware_is_unchanged_without_dp_attention(sglang_arguments_modu
     logger.warning.assert_not_called()
 
 
-@pytest.mark.parametrize("attn_dp_size, expected", [(1, False), (2, True)])
+@pytest.mark.parametrize("attn_dp_size, expected", [(None, False), (1, False), (2, True)])
 def test_router_uses_sglang_v1_attention_dp_size(sglang_arguments_module, attn_dp_size, expected):
     args = _args(sglang_attn_dp_size=attn_dp_size, rollout_num_gpus_per_engine=2)
     del args.sglang_enable_dp_attention
 
     sglang_arguments_module.validate_args(args)
 
+    assert args.sglang_enable_dp_attention is expected
     assert args.router_dp_aware is expected
 
 
@@ -107,13 +108,14 @@ def test_v1_rejects_engine_replicas_even_with_attention_dp(sglang_arguments_modu
         sglang_arguments_module.validate_args(args)
 
 
-def test_v1_exposes_dp_attention_before_indexer_replay_validation(sglang_arguments_module, monkeypatch):
+@pytest.mark.parametrize("argv, enabled", [([], False), (["--sglang-attn-dp-size", "2"], True)])
+def test_v1_exposes_dp_attention_before_indexer_replay_validation(sglang_arguments_module, monkeypatch, argv, enabled):
     def register(parser):
-        parser.add_argument("--attn-dp-size", type=int, default=1)
+        parser.add_argument("--attn-dp-size", type=int, default=None)
 
     monkeypatch.setattr(sglang_arguments_module, "ServerArgs", SimpleNamespace(add_cli_args=register))
-    monkeypatch.setattr(sys, "argv", ["train", "--sglang-attn-dp-size", "2"])
-    assert sglang_arguments_module.sglang_parse_args().sglang_enable_dp_attention is True
+    monkeypatch.setattr(sys, "argv", ["train", *argv])
+    assert sglang_arguments_module.sglang_parse_args().sglang_enable_dp_attention is enabled
 
 
 @pytest.mark.parametrize("prefix", ["router", "sglang-router"])

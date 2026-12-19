@@ -1,28 +1,32 @@
 From 2be1efec7858d28be702915957f236789efee5f2 Mon Sep 17 00:00:00 2001
 From: TheUgliestofWuli <ilanzhu@icloud.com>
 Date: Fri, 20 Nov 2026 16:20:54 +0000
-Subject: [PATCH] fix(npu): adapt SGLang to Relax weight updates and KV offload
+Subject: [PATCH] fix(npu): support Qwen4Exp and Relax weight updates on SGLang
 
-Keep the graph, routing, health check and distributed weight update
-compatibility changes for Relax. Clear and synchronize KV caches
-before offloading them and skip redundant flushes while offloaded.
-Allow 1800 seconds for unbalanced model loading.
+Retain graph, routing, health and distributed BF16 compatibility.
+Use the scheduler's control groups and PP flush votes for readiness.
+Synchronize KV release and refresh PLE and convolution state after
+verification or weight updates. Preserve the upstream admin checks.
 ---
- python/pyproject_npu.toml                     |  2 +-
- python/sglang/srt/arg_groups/fields/exec_.py  |  5 +-
- python/sglang/srt/entrypoints/http_server.py  |  2 +-
- .../npu/quantization/moe_methods.py           |  5 +-
- python/sglang/srt/managers/io_struct.py       | 16 +++-
- python/sglang/srt/managers/scheduler.py       |  8 ++
- .../scheduler_components/flush_wrapper.py     | 51 ++++++++++++
- .../scheduler_components/weight_updater.py    | 82 +++++++++++++++++--
- .../srt/managers/tokenizer_control_mixin.py   | 14 +++-
- .../load_model_utils.py                       |  2 +-
- .../srt/utils/torch_memory_saver_adapter.py   |  8 +-
- 11 files changed, 173 insertions(+), 22 deletions(-)
+ python/pyproject_npu.toml                          |    2 -
+ python/sglang/srt/arg_groups/fields/exec_.py       |    5 +
+ python/sglang/srt/entrypoints/http_server.py       |    2 -
+ .../attention/ascend_hybrid_linear_attn_backend.py |   13 +++-
+ .../npu/quantization/moe_methods.py                |    3 +
+ python/sglang/srt/managers/io_struct.py            |   16 ++++
+ python/sglang/srt/managers/scheduler.py            |    8 ++
+ .../managers/scheduler_components/flush_wrapper.py |   58 ++++++++++++++++
+ .../scheduler_components/weight_updater.py         |   74 ++++++++++++++++++--
+ python/sglang/srt/managers/scheduler_pp_mixin.py   |   20 +++++
+ .../sglang/srt/managers/tokenizer_control_mixin.py |   15 +++-
+ .../model_runner_components/load_model_utils.py    |    2 -
+ python/sglang/srt/models/qwen2_moe.py              |   13 +++-
+ python/sglang/srt/models/qwen4_exp.py              |   14 ++++
+ .../sglang/srt/utils/torch_memory_saver_adapter.py |    8 +-
+ 15 files changed, 221 insertions(+), 32 deletions(-)
 
 diff --git a/python/pyproject_npu.toml b/python/pyproject_npu.toml
-index 47284904e5..726f365cb4 100644
+index ac71e71..5deca21 100644
 --- a/python/pyproject_npu.toml
 +++ b/python/pyproject_npu.toml
 @@ -68,7 +68,7 @@ dependencies = [
@@ -31,14 +35,14 @@ index 47284904e5..726f365cb4 100644
    "tqdm",
 -  "transformers==5.19.0",
 +  "transformers==5.16.1",
+   "urllib3>=2.3",
    "uvicorn",
    "uvloop",
-   "xxhash",
 diff --git a/python/sglang/srt/arg_groups/fields/exec_.py b/python/sglang/srt/arg_groups/fields/exec_.py
-index dcdc59f60a..2ad250a1bd 100644
+index 66aea29..be36a31 100644
 --- a/python/sglang/srt/arg_groups/fields/exec_.py
 +++ b/python/sglang/srt/arg_groups/fields/exec_.py
-@@ -707,7 +707,10 @@ class ExecGraph(msgspec.Struct):
+@@ -761,7 +761,10 @@ class ExecGraph(msgspec.Struct):
      ] = None
      cuda_graph_bs_decode: A[
          Optional[List[int]],
@@ -51,10 +55,10 @@ index dcdc59f60a..2ad250a1bd 100644
      cuda_graph_bs_prefill: A[
          Optional[List[int]],
 diff --git a/python/sglang/srt/entrypoints/http_server.py b/python/sglang/srt/entrypoints/http_server.py
-index 8c55e2a35a..f42850d91d 100644
+index 4537806..89cafc9 100644
 --- a/python/sglang/srt/entrypoints/http_server.py
 +++ b/python/sglang/srt/entrypoints/http_server.py
-@@ -792,7 +792,7 @@ async def health_generate(request: Request) -> Response:
+@@ -777,7 +777,7 @@ async def health_generate(request: Request) -> Response:
      ):
          return Response(status_code=200)
 
@@ -63,24 +67,60 @@ index 8c55e2a35a..f42850d91d 100644
      # uuid keeps rids unique across tokenizer workers (a bare time.time() can
      # collide, and colliding rids overwrite each other's detokenize state).
      rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
+index bcb3d6c..b0b305d 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_hybrid_linear_attn_backend.py
+@@ -13,6 +13,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+     HybridLinearAttnBackend,
+     MambaAttnBackendBase,
+ )
++from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
+ from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+     ForwardMetadata,
+ )
+@@ -278,7 +279,6 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
+         - index_select kernel launches
+         - nonzero kernel launches
+         """
+-        del req_pool_indices  # accepted for hook parity
+         request_number = last_correct_step_indices.shape[0]
+
+         if state_slots is None:
+@@ -350,7 +350,16 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
+                 draft_token_num,
+             )
+
+-        return
++        src_indices_raw = None
++        if pp_spec_stable_rows_enabled() and req_pool_indices is not None:
++            src_indices_raw = req_pool_indices[:request_number]
++        self._update_ple_state_after_mtp_verify(
++            state_indices_tensor,
++            last_correct_step_indices,
++            mamba_track_indices,
++            mamba_steps_to_track,
++            src_indices_raw,
++        )
+
+     def update_verify_buffers_to_fill_after_draft(
+         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
 diff --git a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
-index 8b7427c6d4..300ca1eb48 100644
+index f0159d5..8156570 100644
 --- a/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
 +++ b/python/sglang/srt/hardware_backend/npu/quantization/moe_methods.py
-@@ -1012,7 +1012,10 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
-         self._validate_weight_prefix(layer, weight_prefix)
-
-         weight: torch.Tensor = getattr(layer, f"{weight_prefix}_weight")
--        weight.data = npu_format_cast(weight)
-+        # Unquant GMM consumes ND-contiguous expert weights.  The FRACTAL_NZ
-+        # re-layout corrupts the values read by the GMM2 raw-pointer path (the
-+        # same issue fixed by the removed NPU unquant format-cast hunk).
-+        weight.data = weight.data.contiguous()
+@@ -1033,7 +1033,8 @@ class NPUUnquantMoEMethod(_NPUMoEMethodBase):
+             # fused_op owns the per-expert list; the grouped-matmul copy is dead.
+             release_mega_moe_stacked_weight(layer, weight_prefix)
+         else:
+-            weight.data = npu_format_cast(weight)
++            # The BF16 grouped-matmul fallback consumes ND-contiguous weights.
++            weight.data = weight.data.contiguous()
 
          if weight_prefix == "w13":
              self._set_moe_dispatch_dtype(layer, "bf16")
 diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
-index d98554a0e7..d22902c0a5 100644
+index 9bf7b02..b4a8321 100644
 --- a/python/sglang/srt/managers/io_struct.py
 +++ b/python/sglang/srt/managers/io_struct.py
 @@ -26,6 +26,7 @@ import copy
@@ -91,7 +131,7 @@ index d98554a0e7..d22902c0a5 100644
  from array import array
  from collections import Counter
  from dataclasses import dataclass, field
-@@ -347,6 +348,8 @@ class GenerateReqInput:
+@@ -355,6 +356,8 @@ class GenerateReqInput:
 
      # For DP routing — external router assigns a specific DP worker
      routed_dp_rank: Optional[int] = None
@@ -100,7 +140,7 @@ index d98554a0e7..d22902c0a5 100644
      # For PD disagg — hint telling decode which prefill DP worker has the KV cache
      disagg_prefill_dp_rank: Optional[int] = None
      # Routing key for routing-key schedule policy
-@@ -478,6 +481,15 @@ class GenerateReqInput:
+@@ -487,6 +490,15 @@ class GenerateReqInput:
              ValueError: If inputs are not properly specified (e.g., none or all of
                         text, input_ids, input_embeds are provided)
          """
@@ -116,16 +156,16 @@ index d98554a0e7..d22902c0a5 100644
          self._validate_inputs()
          self._determine_batch_size()
          if self.session_id is not None and self.session_params is not None:
-@@ -2030,6 +2042,8 @@ class ClearHiCacheReqOutput(BaseReq, kw_only=True):
-
- class FlushCacheReqInput(BaseReq, kw_only=True):
+@@ -2073,6 +2085,8 @@ class FlushCacheReqInput(BaseReq, kw_only=True):
      timeout_s: Optional[float] = None
+     # Internal PP relay: PP0 asks the stages of this DP replica to vote.
+     pp_probe: bool = False
 +    # Abort-mode pauses are owned by the tokenizer, not the scheduler.
 +    prepare_weight_update: bool = False
 
 
  class FlushCacheReqOutput(BaseReq, kw_only=True):
-@@ -2190,7 +2204,7 @@ class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
+@@ -2242,7 +2256,7 @@ class UpdateWeightsFromDistributedReqInput(BaseReq, kw_only=True):
      # Optional format specification for loading
      load_format: Optional[str] = None
      # which runners the op applies to
@@ -135,26 +175,26 @@ index d98554a0e7..d22902c0a5 100644
      torch_empty_cache: bool = False
 
 diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 04ef6ae4dc..76992ceac2 100644
+index 9b62557..46a82d3 100644
 --- a/python/sglang/srt/managers/scheduler.py
 +++ b/python/sglang/srt/managers/scheduler.py
-@@ -331,6 +331,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
+@@ -90,6 +90,7 @@ from sglang.srt.configs.model_config import (
+     is_minimax_sparse,
+     is_unlimited_ocr_v2,
  )
- from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
- from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 +from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
- from sglang.srt.managers.scheduler_components.weight_updater import (
-     SchedulerWeightUpdaterManager,
- )
-@@ -1427,6 +1428,7 @@ class Scheduler(
-             flush_cache=self.flush_cache,
+ from sglang.srt.constrained.grammar_manager import GrammarManager
+ from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix
+ from sglang.srt.disaggregation import role_switch
+@@ -1460,6 +1461,7 @@ class Scheduler(
              is_fully_idle=self.is_fully_idle,
              send_output=self.send_control_output,
+             pp_rank=get_parallel().pp_rank if get_parallel().pp_size > 1 else None,
 +            weight_update_rejection=lambda: self.weight_updater.legacy_update_rejection(),
          )
          self._last_logged_elastic_radix_namespace: Optional[str] = None
          self.session_controller = SessionController(self.tree_cache)
-@@ -6054,6 +6056,8 @@ class Scheduler(
+@@ -6340,6 +6342,8 @@ class Scheduler(
          self.metrics_reporter.record_scheduler_idle()
 
      def _record_scheduler_state_for_paused_engine(self) -> None:
@@ -163,45 +203,43 @@ index 04ef6ae4dc..76992ceac2 100644
          if self.deferred_responses.has_pending():
              self.deferred_responses.stream_released()
              time.sleep(0)
-@@ -6253,6 +6257,9 @@ class Scheduler(
-     def flush_cache(self, empty_cache: bool = True):
+@@ -6571,6 +6575,9 @@ class Scheduler(
          """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
-         if self.is_fully_idle(ignore_waiting=self.pause_state.paused):
+         # After the PP vote, every stage must enter reset on the same iteration.
+         if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
 +            if GPU_MEMORY_TYPE_KV_CACHE in self.weight_updater.offload_tags:
-+                # The release already cleared and synchronized these pools.
++                # Release cleared the pools before unmapping them.
 +                return True
              self.cur_batch_for_debug = None
              self.last_batch = None
              if self.uocr_runtime is not None:
-@@ -6669,6 +6676,7 @@ class Scheduler(
+@@ -6990,6 +6997,7 @@ class Scheduler(
          self.kv_events_publisher.publish_kv_events()
 
      def continue_generation(self, recv_req: ContinueGenerationReqInput):
 +        self.flush_wrapper.weight_update_ready = False
          if recv_req.torch_empty_cache:
              before_mb = torch.cuda.memory_reserved() / (1024 * 1024)
-             torch.cuda.empty_cache()
+             current_platform.empty_cache()
 diff --git a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
-index 5dd7caafe2..a2c39b8cf9 100644
+index b0a2eb8..1275f46 100644
 --- a/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
 +++ b/python/sglang/srt/managers/scheduler_components/flush_wrapper.py
-@@ -2,7 +2,33 @@ import logging
+@@ -2,7 +2,31 @@ import logging
  import time
  from typing import Callable, Optional, Tuple
 
 +import torch
 +
  from sglang.srt.managers.io_struct import FlushCacheReqInput, FlushCacheReqOutput
-+from sglang.srt.runtime_context import get_exec, get_parallel
++from sglang.srt.runtime_context import get_parallel, is_control_broadcast_local
 +
 +
 +def _weight_update_ready(ready: bool) -> bool:
 +    # Match RequestReceiver's control broadcast. With local control, another
 +    # DP replica may still be running the scheduler's TP-wide all-gather.
 +    parallel = get_parallel()
-+    if parallel.attn_dp_enabled and (
-+        parallel.enable_dp_attention_local_control_broadcast or get_exec().moe.is_ep_scale_joiner
-+    ):
++    if is_control_broadcast_local():
 +        groups = []
 +        if parallel.attn_tp_size > 1:
 +            groups.append(parallel.attn_tp_group.cpu_group)
@@ -219,10 +257,10 @@ index 5dd7caafe2..a2c39b8cf9 100644
 
 
  class SchedulerFlushWrapper:
-@@ -12,14 +38,39 @@ class SchedulerFlushWrapper:
-         flush_cache: Callable[[], bool],
+@@ -13,18 +37,52 @@ class SchedulerFlushWrapper:
          is_fully_idle: Callable[[], bool],
          send_output: Callable[[FlushCacheReqOutput, FlushCacheReqInput], None],
+         pp_rank: Optional[int] = None,
 +        weight_update_rejection: Optional[Callable[[], Optional[str]]] = None,
      ) -> None:
 +        self._weight_update_rejection = weight_update_rejection
@@ -231,27 +269,40 @@ index 5dd7caafe2..a2c39b8cf9 100644
          self._is_fully_idle = is_fully_idle
          # Answers a deferred flush through the scheduler's control-reply path.
          self._send_output = send_output
+         self._pp_rank = pp_rank
 +        self.weight_update_ready = False
          self._pending: Optional[Tuple[FlushCacheReqInput, float]] = None
+         self._pp_retry = False
 
++    @property
++    def preparing_pp_weight_update(self) -> bool:
++        return self._pending is not None and self._pending[0].prepare_weight_update
++
++    def weight_update_error(self, ready: bool) -> Optional[str]:
++        error = None
++        if ready and self._weight_update_rejection is not None:
++            try:
++                error = self._weight_update_rejection()
++            except Exception as exc:
++                # Still join the readiness reduction on every control rank.
++                logging.exception("Weight update preflight failed")
++                error = f"Weight update preflight failed: {exc}"
++        # Relax polls on HTTP errors and only the leader returns its message.
++        if error and error != self._last_weight_update_error:
++            logging.error("Distributed weight update rejected: %s", error)
++        self._last_weight_update_error = error
++        return error
++
      def handle(self, recv_req: FlushCacheReqInput) -> Optional[FlushCacheReqOutput]:
 +        if recv_req.prepare_weight_update:
++            self.weight_update_ready = False
+         if self._pp_rank is not None and self._pp_rank != 0:
+             return None  # Only PP0 owns the caller and its deadline.
++        if self._pp_rank is None and recv_req.prepare_weight_update:
 +            # Only the synchronous control request reaches all TP ranks together.
 +            # Deferred flush callbacks can run on different scheduler iterations.
-+            self.weight_update_ready = False
 +            ready = self._pending is None and self._flush_cache()
-+            error = None
-+            if ready and self._weight_update_rejection is not None:
-+                try:
-+                    error = self._weight_update_rejection()
-+                except Exception as exc:
-+                    # Still join the readiness reduction on every control rank.
-+                    logging.exception("Weight update preflight failed")
-+                    error = f"Weight update preflight failed: {exc}"
-+            # Relax polls on HTTP errors and only the leader returns its message.
-+            if error and error != self._last_weight_update_error:
-+                logging.error("Distributed weight update rejected: %s", error)
-+            self._last_weight_update_error = error
++            error = self.weight_update_error(ready)
 +            ready = _weight_update_ready(ready and error is None)
 +            self.weight_update_ready = ready
 +            return FlushCacheReqOutput(success=ready, message=error or "")
@@ -260,10 +311,10 @@ index 5dd7caafe2..a2c39b8cf9 100644
              return FlushCacheReqOutput(
                  success=False,
 diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-index 21c199d49b..b39a96f578 100644
+index 75602c0..b149487 100644
 --- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
 +++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
-@@ -218,18 +218,64 @@ class SchedulerWeightUpdaterManager:
+@@ -229,12 +229,54 @@ class SchedulerWeightUpdaterManager:
              runners += self.draft_worker.weight_update_runners()
          return runners
 
@@ -319,17 +370,7 @@ index 21c199d49b..b39a96f578 100644
              return UpdateWeightsFromDistributedReqOutput(
                  success=False,
                  message="update_weights_from_distributed must run between "
-                 "begin_weight_update() and end_weight_update()",
-             )
-         with self._observe_weight_load("distributed"):
-+            if self._session is None and (
-+                self.scheduler.enable_overlap or get_parallel().pp_size > 1
-+            ):
-+                self.scheduler.schedule_stream.wait_stream(self.scheduler.forward_stream)
-             # only the target runner joined the update group; drafts load its receive
-             target = self.tp_worker.model_runner.weight_updater
-             try:
-@@ -244,13 +290,16 @@ class SchedulerWeightUpdaterManager:
+@@ -256,13 +298,16 @@ class SchedulerWeightUpdaterManager:
                  success, message = False, f"Failed to receive weights: {e}"
                  logger.error(message)
              else:
@@ -351,7 +392,7 @@ index 21c199d49b..b39a96f578 100644
                  self.record_weight_version_after_update(recv_req.weight_version)
                  success, message = self.flush_cache_after_weight_update(
                      recv_req, success, message
-@@ -263,8 +312,18 @@ class SchedulerWeightUpdaterManager:
+@@ -275,8 +320,18 @@ class SchedulerWeightUpdaterManager:
          self, weights: List[Tuple[str, torch.Tensor]], selector: str
      ) -> Tuple[bool, str]:
          """Load tensors the target runner received into every selected runner."""
@@ -371,42 +412,74 @@ index 21c199d49b..b39a96f578 100644
              success, message = runner.weight_updater.load_weights_from_distributed(
                  weights
              )
-@@ -492,7 +551,8 @@ class SchedulerWeightUpdaterManager:
-             tags = GPU_MEMORY_ALL_TYPES
-
-         for tag in tags:
--            self.offload_tags.add(tag)
-+            if tag != GPU_MEMORY_TYPE_KV_CACHE:
-+                self.offload_tags.add(tag)
-
-         if GPU_MEMORY_TYPE_KV_CACHE in tags:
-             if scheduler is not None:
-@@ -506,9 +566,13 @@ class SchedulerWeightUpdaterManager:
+@@ -542,9 +597,10 @@ class SchedulerWeightUpdaterManager:
                      queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                      if queue is not None:
                          queue.release_memory_occupation()
 -            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-+            # Reset hybrid state mappings while the KV region is still mapped.
-+            # clear() may enqueue device writes; finish them before unmapping.
-             # Cannot be refused: its idle gate is the check at the top.
+-            # Cannot be refused: its idle gate is the check at the top.
++            # Reset the hybrid state while KV memory is mapped and finish its device writes.
              self.flush_cache()
 +            torch.get_device_module().synchronize()
 +            self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
-+            self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
+             self.offload_tags.add(GPU_MEMORY_TYPE_KV_CACHE)
 
          if GPU_MEMORY_TYPE_WEIGHTS in tags:
-             self._assert_weight_cache_inactive("release_memory_occupation")
+diff --git a/python/sglang/srt/managers/scheduler_pp_mixin.py b/python/sglang/srt/managers/scheduler_pp_mixin.py
+index 6c0115b..c09a498 100644
+--- a/python/sglang/srt/managers/scheduler_pp_mixin.py
++++ b/python/sglang/srt/managers/scheduler_pp_mixin.py
+@@ -635,13 +635,20 @@ class SchedulerPPMixin:
+                 self._pp_vote_on_flush_probe
+             )
+             if self._pp_flush_probe:
+-                return [*received, FlushCacheReqInput(pp_probe=True)]
++                self._pp_prepare_update = self.flush_wrapper.preparing_pp_weight_update
++                probe = FlushCacheReqInput(
++                    pp_probe=True, prepare_weight_update=self._pp_prepare_update
++                )
++                return [*received, probe]
+         else:
+             # The raw relay includes requests held behind a pause. Every stage
+             # must vote on the same iteration, even if its dispatcher is held.
+-            self._pp_flush_probe = any(
+-                isinstance(req, FlushCacheReqInput) and req.pp_probe for req in received
++            probe = next(
++                (r for r in received if isinstance(r, FlushCacheReqInput) and r.pp_probe),
++                None,
+             )
++            self._pp_flush_probe = probe is not None
++            self._pp_prepare_update = probe is not None and probe.prepare_weight_update
+         return received
+
+     def _pp_flush_idle(self: Scheduler) -> bool:
+@@ -681,7 +688,14 @@ class SchedulerPPMixin:
+         if idle:
+             # Fence every reset before PP0 can enqueue another storage ticket.
+             success = self.flush_cache(pp_all_idle=True)
++            # A distributed update may start only if every stage accepts it.
++            # Reuse the PP vote, scoped to this replica, after the send fence.
++            if self._pp_prepare_update:
++                error = self.flush_wrapper.weight_update_error(success)
++                success = success and error is None
+             (idle,) = self._pp_flush_vote([success], across_stages=True)
++        if self._pp_prepare_update:
++            self.flush_wrapper.weight_update_ready = bool(idle)
+         if self.pp_group.is_first_rank:
+             self.flush_wrapper.finish_pp_probe(bool(idle))
+
 diff --git a/python/sglang/srt/managers/tokenizer_control_mixin.py b/python/sglang/srt/managers/tokenizer_control_mixin.py
-index c9f1e07550..8ccec9255c 100644
+index e5cfb33..f101588 100644
 --- a/python/sglang/srt/managers/tokenizer_control_mixin.py
 +++ b/python/sglang/srt/managers/tokenizer_control_mixin.py
-@@ -331,9 +331,17 @@ class TokenizerControlMixin:
+@@ -372,10 +372,17 @@ class TokenizerControlMixin:
          self: TokenizerManager, timeout_s: Optional[float] = None
      ) -> FlushCacheReqOutput:
          self.auto_create_handle_loop()
--        result = (
--            await self.flush_cache_communicator(FlushCacheReqInput(timeout_s=timeout_s))
--        )[0]
+-        results = await self.flush_cache_communicator(
+-            FlushCacheReqInput(timeout_s=timeout_s)
+-        )
+-        result = next((reply for reply in results if not reply.success), results[0])
 +        req = FlushCacheReqInput(timeout_s=timeout_s)
 +        if not timeout_s and self.is_pause:
 +            # Serialize the paused flush with resume and weight-update requests.
@@ -422,7 +495,7 @@ index c9f1e07550..8ccec9255c 100644
              self.mm_processor.clear_preprocess_cache()
          return result
 diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
-index e831c37b27..ca011044eb 100644
+index 75cb780..8d07cde 100644
 --- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
 +++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
 @@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
@@ -433,9 +506,92 @@ index e831c37b27..ca011044eb 100644
 +UNBALANCED_MODEL_LOADING_TIMEOUT_S = 1800  # leave more time for post data processing
 
 
- def reserve_rope_cache_for_long_sequences(model, model_config, logger=None):
+ def reserve_rope_cache_for_long_sequences(model, model_config):
+diff --git a/python/sglang/srt/models/qwen2_moe.py b/python/sglang/srt/models/qwen2_moe.py
+index a947a46..e756668 100644
+--- a/python/sglang/srt/models/qwen2_moe.py
++++ b/python/sglang/srt/models/qwen2_moe.py
+@@ -375,10 +375,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             routing_method_type=self.experts.routing_method_type,
+         )
+
++        self._fp32_router = _is_npu and config.model_type == "qwen4_exp_text"
+         self.gate = ReplicatedLinear(
+             config.hidden_size,
+             config.num_experts,
+             bias=False,
++            params_dtype=torch.float32 if self._fp32_router else None,
+             quant_config=None,
+             prefix=add_prefix("gate", prefix),
+         )
+@@ -618,7 +620,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+         shared_output = None
+         if hidden_states.shape[0] > 0:
+             # router_logits: (num_tokens, n_experts)
+-            router_logits, _ = self.gate(hidden_states)
++            router_logits = self._router_logits(hidden_states)
+             if _is_npu and not trace_e2e and envs.SGLANG_NPU_QWEN_MOE_STAGED.get():
+                 from sglang.srt.hardware_backend.npu.moe.qwen_shared_overlap import (
+                     staged_shared_forward,
+@@ -692,7 +694,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+         topk_ids = None
+         topk_weights = None
+         if num_tokens > 0:
+-            router_logits, _ = self.gate(hidden_states)
++            router_logits = self._router_logits(hidden_states)
+             shared_output = self._forward_shared_experts(hidden_states)
+             topk_output = self.topk(
+                 hidden_states,
+@@ -729,6 +731,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             self.experts.supports_deferred_finalize and self.shared_expert is not None
+         )
+
++    def _router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        if self._fp32_router:
++            hidden_states = hidden_states.float()
++        return self.gate(hidden_states)[0]
++
+     def _forward_router_experts(
+         self,
+         hidden_states: torch.Tensor,
+@@ -740,7 +747,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
+             if topk_output is not None:
+                 return self.experts(hidden_states, topk_output)
+         # router_logits: (num_tokens, n_experts)
+-        router_logits, _ = self.gate(hidden_states)
++        router_logits = self._router_logits(hidden_states)
+         topk_output = self.topk(hidden_states, router_logits)
+         if defer_finalize:
+             if not self.supports_deferred_finalize:
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 5fc2b6d..469d0c8 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -3118,9 +3118,21 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+                 f"{skipped_visual_count} visual weights"
+             )
+
+-        for module in self.modules():
++        for name, module in self.named_modules():
+             if isinstance(module, Qwen3_5GatedDeltaNet):
+                 module.finalize_fused_in_proj()
++                if _is_npu and f"{name}.conv1d.weight" in loaded_params:
++                    attn = module.attn
++                    transposed = attn.conv_weights.transpose(0, 1)
++                    cached = getattr(attn, "_conv_weights_t", None)
++                    if cached is None:
++                        # Allocate with the checkpoint weights before graph capture.
++                        attn.register_buffer(
++                            "_conv_weights_t", transposed.contiguous(), persistent=False
++                        )
++                    else:
++                        # Captured convolutions use the existing buffer's address.
++                        cached.copy_(transposed)
+
+         return loaded_params
+
 diff --git a/python/sglang/srt/utils/torch_memory_saver_adapter.py b/python/sglang/srt/utils/torch_memory_saver_adapter.py
-index 613fd033b8..cabcb01cc1 100644
+index 613fd03..cabcb01 100644
 --- a/python/sglang/srt/utils/torch_memory_saver_adapter.py
 +++ b/python/sglang/srt/utils/torch_memory_saver_adapter.py
 @@ -64,7 +64,7 @@ class TorchMemorySaverAdapter(ABC):

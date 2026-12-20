@@ -26,6 +26,29 @@ else
     export LOG_DIR=${LOG_DIR:-$RUN_DIR/logs} TENSORBOARD_DIR=${TENSORBOARD_DIR:-$RUN_DIR/tensorboard}
 fi
 cd "$RUN_DIR"
+
+# Supply site settings in the launch environment on every node.
+: "${MODEL_DIR:?Set MODEL_DIR}"
+: "${GENRM_DIR:?Set GENRM_DIR}"
+: "${DQA_AFEI_BASE:?Set DQA_AFEI_BASE}"
+: "${DQA_ZF_BASE:?Set DQA_ZF_BASE}"
+: "${DQA_ZF_AUTO_BASE:?Set DQA_ZF_AUTO_BASE}"
+: "${DQA_POSTERIOR_CKPT:?Set DQA_POSTERIOR_CKPT}"
+: "${DQA_POSTERIOR_URL:?Set DQA_POSTERIOR_URL}"
+# Only pass the path. The reward worker reads the credential locally.
+: "${DQA_POSTERIOR_API_KEY_SOURCE_FILE:?Set DQA_POSTERIOR_API_KEY_SOURCE_FILE}"
+unset DQA_POSTERIOR_API_KEY
+
+if [[ -n ${TRAIN_PARQUET:-} ]]; then
+    TRAIN_FILES=("$TRAIN_PARQUET")
+else
+    : "${DATA_DIR:?Set DATA_DIR or TRAIN_PARQUET}"
+    shopt -s nullglob
+    TRAIN_FILES=("$DATA_DIR"/*.parquet)
+    shopt -u nullglob
+fi
+(( ${#TRAIN_FILES[@]} )) || { echo "No *.parquet files in DATA_DIR" >&2; exit 2; }
+
 export PATH="/usr/local/python3.12.15/bin:$PATH" PYTHONDONTWRITEBYTECODE=1
 
 # Prefer platform variables. In a plain SSH session supply the same MASTER_ADDR
@@ -87,42 +110,12 @@ if (( GLOBAL_BATCH_SIZE != ROLLOUT_BATCH_SIZE * N_SAMPLES_PER_PROMPT || GLOBAL_B
     echo "GBS must equal prompts x samples and be divisible by training DP=$DP_SIZE" >&2
     exit 2
 fi
-# Optional local KEY=value file. Accept only site defaults, never evaluate shell code.
-if [[ -f $RUN_DIR/.env ]]; then
-    while IFS='=' read -r key value; do
-        case $key in
-            MODEL_DIR|GENRM_DIR|DATA_DIR|DQA_AFEI_BASE|DQA_ZF_BASE|DQA_ZF_AUTO_BASE|DQA_POSTERIOR_CKPT|DQA_POSTERIOR_URL|DQA_POSTERIOR_API_KEY_SOURCE_FILE)
-                [[ -n ${!key:-} ]] || printf -v "$key" '%s' "$value"
-                ;;
-        esac
-    done < "$RUN_DIR/.env"
-fi
-MODEL_DIR="${MODEL_DIR:?Set MODEL_DIR or provide it in the local .env file}"
-GENRM_DIR="${GENRM_DIR:?Set GENRM_DIR or provide it in the local .env file}"
-DATA_DIR=${DATA_DIR:-}
-if [[ -n ${TRAIN_PARQUET:-} ]]; then
-    TRAIN_FILES=("$TRAIN_PARQUET")
-else
-    : "${DATA_DIR:?Set DATA_DIR or TRAIN_PARQUET}"
-    shopt -s nullglob
-    TRAIN_FILES=("$DATA_DIR"/*.parquet)
-    shopt -u nullglob
-fi
-(( ${#TRAIN_FILES[@]} )) || { echo "No *.parquet files in DATA_DIR" >&2; exit 2; }
 # Relax's resolve_path_plan accepts a Python list literal. repr escapes quotes in filenames.
 PROMPT_DATA=$(python3 -c 'import sys; print(repr(sys.argv[1:]))' "${TRAIN_FILES[@]}")
 USE_ROLLOUT_ROUTING_REPLAY=${USE_ROLLOUT_ROUTING_REPLAY:-0}
 SAVE_INTERVAL=${SAVE_INTERVAL:-0}
 [[ $SAVE_INTERVAL =~ ^[0-9]+$ ]] || exit 2
-unset DQA_POSTERIOR_API_KEY
 export DQA_JUDGE_BACKEND=genrm
-export DQA_AFEI_BASE="${DQA_AFEI_BASE:?Set DQA_AFEI_BASE or provide it in the local .env file}"
-export DQA_ZF_BASE="${DQA_ZF_BASE:?Set DQA_ZF_BASE or provide it in the local .env file}"
-export DQA_ZF_AUTO_BASE="${DQA_ZF_AUTO_BASE:?Set DQA_ZF_AUTO_BASE or provide it in the local .env file}"
-export DQA_POSTERIOR_CKPT="${DQA_POSTERIOR_CKPT:?Set DQA_POSTERIOR_CKPT or provide it in the local .env file}"
-export DQA_POSTERIOR_URL="${DQA_POSTERIOR_URL:?Set DQA_POSTERIOR_URL or provide it in the local .env file}"
-# Forward only the path. The reward worker reads the posterior credential locally.
-export DQA_POSTERIOR_API_KEY_SOURCE_FILE="${DQA_POSTERIOR_API_KEY_SOURCE_FILE:?Set DQA_POSTERIOR_API_KEY_SOURCE_FILE or provide it in the local .env file}"
 
 source /usr/local/Ascend/ascend-toolkit/set_env.sh >/dev/null
 source /usr/local/Ascend/cann-9.2.0/share/info/ascendnpu-ir/bin/set_env.sh >/dev/null

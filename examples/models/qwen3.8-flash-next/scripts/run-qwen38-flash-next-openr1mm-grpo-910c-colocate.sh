@@ -192,6 +192,10 @@ if [[ ${ENABLE_MTP:-0} == 1 ]]; then
 fi
 if [[ $USE_ROLLOUT_ROUTING_REPLAY == 1 ]]; then EXTRA_ARGS+=(--use-rollout-routing-replay); fi
 
+if [[ ${ROLLOUT_LOAD_FROZEN_PLE_FROM_HF:-0} == 1 ]]; then
+    EXTRA_ARGS+=(--rollout-load-frozen-ple-from-hf --sglang-load-format auto)
+fi
+
 if [[ ${USE_CLEARML:-0} == 1 ]]; then
     EXTRA_ARGS+=(--use-metrics-service --use-clearml --tb-project-name "${PROJECT_NAME:-Relax/rl/openr1mm}" --tb-experiment-name "$EXP_NAME")
 fi

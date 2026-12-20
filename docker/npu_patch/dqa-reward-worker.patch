@@ -1,0 +1,30 @@
+diff --git a/examples/dqa_vlm/reward_dqa_vlm_qwen38.py b/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
+--- a/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
++++ b/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
+@@ -2305,6 +2305,18 @@
+         # Ray's async-actor default of 1000); the real throttle is
+         # DQA_JUDGE_MAX_CONCURRENCY.
+         concurrency = _env_int("DQA_REWARD_WORKER_CONCURRENCY", 1000)
++        ips = [ip.strip() for ip in os.environ.get("DQA_REWARD_NODE_IPS", "").split(",") if ip.strip()]
++        strategies = []
++        if ips:
++            import ray
++            from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
++
++            alive = {node["NodeManagerAddress"]: node["NodeID"] for node in ray.nodes() if node["Alive"]}
++            missing = set(ips) - alive.keys()
++            if missing:
++                raise RuntimeError(f"DQA CPU worker nodes have not joined Ray: {sorted(missing)}")
++            strategies = [NodeAffinitySchedulingStrategy(alive[ip], soft=False) for ip in ips]
++
+         cls = _get_reward_worker_cls()
+         _reward_pool = [
+             cls.options(
+@@ -2313,6 +2325,7 @@
+                 num_cpus=num_cpus,
+                 num_gpus=0,
+                 max_concurrency=concurrency,
++                **({"scheduling_strategy": strategies[i % len(strategies)]} if strategies else {}),
+             ).remote()
+             for i in range(n)
+         ]

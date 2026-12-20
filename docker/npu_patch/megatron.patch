@@ -260,10 +260,23 @@ index 2e9164824..6cab13c79 100644
  
  # works as a drop-in replacement for amp_C.multi_tensor_scale
 diff --git a/megatron/training/training.py b/megatron/training/training.py
-index 3930cc46a..7f1bbf9d3 100644
+index 3930cc46a..109dcbbb9 100644
 --- a/megatron/training/training.py
 +++ b/megatron/training/training.py
-@@ -1622,11 +1622,27 @@ def wrap_model_chunks_with_ddp(
+@@ -228,7 +228,11 @@ from megatron.training.utils import is_hybrid_model
+
+ try:
+     from torch_memory_saver import torch_memory_saver
+-    torch_memory_saver.hook_mode = "torch"
++    # Keep pause/resume and disable() on the same hook that intercepts allocations.
++    # Using the torch hook alongside the preloaded hook leaves its tracking enabled.
++    torch_memory_saver.hook_mode = (
++        "preload" if "torch_memory_saver_hook_mode_preload." in os.environ.get("LD_PRELOAD", "") else "torch"
++    )
+     HAVE_TORCH_MEMORY_SAVER = True
+ except ImportError:
+     HAVE_TORCH_MEMORY_SAVER = False
+@@ -1622,11 +1626,27 @@ def wrap_model_chunks_with_ddp(
  def get_model(model_provider_func, model_type=ModelType.encoder_or_decoder, wrap_with_ddp=True, config=None, pg_collection=None):
      """Build the model."""
      args = get_args()
@@ -373,7 +386,6 @@ index 99853939f..e594161e9 100644
                      loss_mask=loss_mask,
                      output_layer=self.output_layer,
                      output_weight=output_weight,
-
 diff --git a/megatron/core/ssm/gated_delta_net.py b/megatron/core/ssm/gated_delta_net.py
 index 1dbaf161e..51eb9e177 100644
 --- a/megatron/core/ssm/gated_delta_net.py
@@ -960,3 +972,67 @@ index 18cb5ef..0e15d79 100644
 +            args.async_strategy = "mcore"
 
      # Inference args
+diff --git a/megatron/core/transformer/moe/moe_utils.py b/megatron/core/transformer/moe/moe_utils.py
+index ca004bd..0b565c4 100644
+--- a/megatron/core/transformer/moe/moe_utils.py
++++ b/megatron/core/transformer/moe/moe_utils.py
+@@ -786,6 +786,12 @@ def topk_routing_with_score_function(
+                 scores, topk, num_groups, group_topk, _compute_topk
+             )
+
++    import os
++    if os.environ.get("ENABLE_ROUTING_REPLAY") == "1":
++        from relax.distributed.replay_manager.backend.megatron import get_routing_replay_compute_topk
++
++        compute_topk = get_routing_replay_compute_topk(compute_topk)
++
+     # Precision notes:
+     # - Logits are converted to fp32 for score functions.
+     # - All the intermediate calculations are in fp32.
+diff --git a/megatron/core/transformer/moe/router.py b/megatron/core/transformer/moe/router.py
+index 235a616..49585f0 100644
+--- a/megatron/core/transformer/moe/router.py
++++ b/megatron/core/transformer/moe/router.py
+@@ -217,6 +217,12 @@ class TopKRouter(Router):
+         if self.config.moe_enable_routing_replay:
+             self.router_replay = RouterReplay()
+
++        import os
++        if os.environ.get("ENABLE_ROUTING_REPLAY") == "1":
++            from relax.distributed.replay_manager.backend.megatron import register_routing_replay
++
++            register_routing_replay(self)
++
+     def _maintain_float32_expert_bias(self):
+         """
+         Maintain the expert bias in float32.
+diff --git a/megatron/core/dist_checkpointing/strategies/torch.py b/megatron/core/dist_checkpointing/strategies/torch.py
+index 31782ac..ffe1cb0 100644
+--- a/megatron/core/dist_checkpointing/strategies/torch.py
++++ b/megatron/core/dist_checkpointing/strategies/torch.py
+@@ -501,6 +501,9 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
+     def _validate_global_shapes(self, metadata, sharded_tensors):
+         for sh_ten in sharded_tensors:
+             if sh_ten.key not in metadata.state_dict_metadata:
++                if self.allow_partial_load:
++                    logger.warning("Skipping tensor missing from checkpoint: %s", sh_ten.key)
++                    continue
+                 raise KeyError(
+                     f"{sh_ten.key} from model not in state dict:"
+                     f" {sorted(metadata.state_dict_metadata.keys())}"
+@@ -529,6 +532,7 @@ class MCoreLoadPlanner(DefaultLoadPlanner):
+         metadata_with_sizes = [
+             (tensor_metadata[key], tensor_metadata[key].size, sharded_tensor)
+             for key, sharded_tensor in self.allow_shape_mismatch_sharded_tensors.items()
++            if key in tensor_metadata or not self.allow_partial_load
+         ]
+         try:
+             # Temporarily set sizes to expected shapes
+@@ -897,6 +901,7 @@ class TorchDistLoadShardedStrategy:
+             planner=MCoreLoadPlanner(
+                 shapes_validation_sharded_tensors=flexible_shape_sharded_tensors,
+                 allow_shape_mismatch_sharded_tensors=allow_shape_mismatch_sharded_tensors,
++                allow_partial_load=True,
+                 flatten_state_dict=False,
+                 flatten_sharded_tensors=False,
+             ),

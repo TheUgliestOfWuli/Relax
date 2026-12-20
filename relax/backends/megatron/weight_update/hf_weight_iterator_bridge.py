@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import dataclasses
+import os
 import re
 import time
 from collections import OrderedDict
@@ -76,6 +77,10 @@ _FUSED_PAIR_FRAGMENTS = (
     (".compressor.wkv.", ".compressor.wgate."),
 )
 _PAIR_SENTINEL = "\x00"
+_QWEN4EXP_MEGAMOE_WEIGHT_SUFFIXES = (
+    ".mlp.experts.linear_fc1.weight",
+    ".mlp.experts.linear_fc2.weight",
+)
 
 
 def _is_lm_head(name: str) -> bool:
@@ -117,6 +122,35 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             collect_adapters=collect_adapters,
         )
         self._expert_buckets, self._non_expert_buckets, self._vanilla_key_map, self._adapter_map = buckets_result
+        self._megamoe_expert_infos: list[ParamInfo] = []
+        if (
+            device_utils.get_device_name() == "npu"
+            and os.environ.get("QWEN38_MEGA_MOE", "0").strip().lower() in {"1", "true", "yes", "on"}
+            and (
+                megamoe_infos := [
+                    info
+                    for bucket in self._expert_buckets
+                    for info in bucket
+                    if info.name.endswith(_QWEN4EXP_MEGAMOE_WEIGHT_SUFFIXES) and len(info.shape) == 3
+                ]
+            )
+            and not self.quantization_config
+            and not collect_adapters
+            and not getattr(self.args, "use_megatron_fsdp", False)
+            and mpu.get_pipeline_model_parallel_world_size() == 1
+            and mpu.get_virtual_pipeline_model_parallel_world_size() in (None, 1)
+            and mpu.get_expert_tensor_parallel_world_size() == 1
+            and mpu.get_expert_model_parallel_world_size() > 1
+            and getattr(get_hf_config(self.args.hf_checkpoint), "model_type", None) in ("qwen4_exp", "qwen4_exp_text")
+        ):
+            # Packed parameters share a name across EP ranks but contain different local experts.
+            self._megamoe_expert_infos = sorted(megamoe_infos, key=lambda info: info.name)
+            megamoe_names = {info.name for info in self._megamoe_expert_infos}
+            self._expert_buckets = [
+                remaining
+                for bucket in self._expert_buckets
+                if (remaining := [info for info in bucket if info.name not in megamoe_names])
+            ]
         self._expert_broadcast_caches = [({}, {}) for _ in self._expert_buckets]
         self._expert_router: ExpertRouter | None = None
         self._async_weight_gather = (
@@ -190,7 +224,7 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             return False
         self._packed_expert_sync = False
         self._direct_expert_layout = None
-        if self._bf16_expert_buckets is None:
+        if self._bf16_expert_buckets is None or getattr(self, "_megamoe_expert_infos", ()):
             return False
         infos = [info for bucket in self._bf16_expert_buckets for info in bucket]
         ranks = dist.get_process_group_ranks(mpu.get_expert_model_parallel_group())
@@ -448,6 +482,38 @@ class HfWeightIteratorBridge(HfWeightIteratorBase):
             extra_fused_groups=fusion_groups,
             yield_large_singletons=native_expert_export and backup_done is not None and bool(self.quantization_config),
         )
+
+        if getattr(self, "_megamoe_expert_infos", ()):
+            yield from _chunk_with_mla_pairing(
+                self._iter_megamoe_expert_params(megatron_local_weights),
+                chunk_size=chunk_size,
+                extra_fused_groups=fusion_groups,
+            )
+
+    def _iter_megamoe_expert_params(
+        self, megatron_local_weights: Mapping[str, torch.Tensor]
+    ) -> Iterator[tuple[str, torch.Tensor]]:
+        group = mpu.get_expert_model_parallel_group()
+        local_weights: list[torch.Tensor] = []
+        invalid: list[str] = []
+        for info in self._megamoe_expert_infos:
+            weight = megatron_local_weights.get(self._vanilla_key_map.get(info.name, ""))
+            if weight is None or weight.shape != info.shape or weight.dtype != info.dtype:
+                invalid.append(info.name)
+            else:
+                local_weights.append(weight)
+        peer_errors = [None] * dist.get_world_size(group=group)
+        dist.all_gather_object(peer_errors, invalid, group=group)
+        if any(peer_errors):
+            raise ValueError(f"Missing or mismatched MegaMoE shards by EP rank: {peer_errors}")
+
+        if dist.get_rank(group=dist.group.WORLD) == 0:
+            logger.info("[Bridge MegaMoE] Exporting %d packed expert projections", len(local_weights))
+        device = device_utils.make_current_torch_device()
+        for info, weight in zip(self._megamoe_expert_infos, local_weights, strict=True):
+            local = weight.detach().to(device=device, non_blocking=_NON_BLOCKING)
+            yield from self._bridge_converter.iter_megamoe_experts(info.name, local)
+            del local
 
     def _iter_bf16_expert_chunks(self, megatron_local_weights):
         group = mpu.get_expert_model_parallel_group()

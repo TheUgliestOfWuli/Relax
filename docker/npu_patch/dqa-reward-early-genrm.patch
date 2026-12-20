@@ -1,0 +1,195 @@
+diff --git a/examples/dqa_vlm/reward_dqa_vlm_qwen38.py b/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
+index bdac8b1..d033b18 100644
+--- a/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
++++ b/examples/dqa_vlm/reward_dqa_vlm_qwen38.py
+@@ -59,6 +59,7 @@ import random
+ import re
+ import threading
+ import time
++import uuid
+ from concurrent.futures import ThreadPoolExecutor
+ from copy import deepcopy
+ from typing import Dict, List, Optional
+@@ -2147,8 +2148,14 @@ def _reward_is_async(reward_cls) -> bool:
+     return inspect.iscoroutinefunction(getattr(reward_cls, "__call__", None))
+
+
+-async def _compute_batch_rewards(samples: list[Sample]) -> list[dict]:
+-    """Compute all configured rewards for a batch of samples.
++_JUDGE_NAMES = tuple(name for name, _ in REWARD_CONFIG if isinstance(REWARD_REGISTRY.get(name), _BaseLLMJudgeReward))
++_GROUP_NAMES = tuple(name for name, _ in REWARD_CONFIG if name not in _JUDGE_NAMES)
++
++
++async def _score_items(
++    samples: list[Sample], names: tuple[str, ...], failed: set[str] | None = None
++) -> list[dict]:
++    """Compute the requested items without weighting or reordering answers.
+
+     All reward functions are fanned out with ``asyncio.gather``. LLM-judge
+     classes are coroutines, so an in-flight judge call costs a coroutine rather
+@@ -2164,8 +2171,6 @@ async def _compute_batch_rewards(samples: list[Sample]) -> list[dict]:
+     genrm_acc = [0.0, 0]
+     _genrm_acc.set(genrm_acc)
+
+-    reward_names = [name for name, _ in REWARD_CONFIG]
+-
+     # Per-sample score dicts
+     num_samples = len(samples)
+     all_scores: list[dict] = [{} for _ in range(num_samples)]
+@@ -2195,17 +2200,50 @@ async def _compute_batch_rewards(samples: list[Sample]) -> list[dict]:
+             if name == "yewu_time_judge":
+                 logger.warning("Time reward failed: INTERNAL_ERROR")
+                 return name, TimeJudgeScores([None] * num_samples, ["INTERNAL_ERROR"] * num_samples)
++            if failed is not None:
++                # An exception here zeros this item for the entire batch. A parsed
++                # None above still affects only the answer that exhausted retries.
++                failed.add(name)
+             logger.warning("Reward function %s failed: %s, returning zeros", name, e)
+             return name, [0.0] * num_samples
+
+-    for name, scores in await asyncio.gather(*[_run_single_reward(n) for n in reward_names]):
++    for name, scores in await asyncio.gather(*[_run_single_reward(n) for n in names]):
+         for i in range(num_samples):
+             all_scores[i][name] = scores[i]
+             if name == "yewu_time_judge":
+                 all_scores[i]["yewu_time_judge_valid"] = float(scores[i] is not None)
+
++    return all_scores
++
++
++async def _compute_batch_rewards(samples: list[Sample], *, pending: tuple | None = None) -> list[dict]:
++    names = tuple(name for name, _ in REWARD_CONFIG)
++    if pending is None:
++        all_scores = await _score_items(samples, names)
++    else:
++        gid, refs = pending
++        if len(refs) != len(samples):
++            raise RuntimeError("Incomplete early DQA group")
++        # Nested refs let Ray start the remaining items while the judges are running.
++        all_scores = await _score_items(samples, _GROUP_NAMES)
++        failed = set()
++        acc = _genrm_acc.get()
++        for i, (group_id, pos, scores, errors, counts) in enumerate(await asyncio.gather(*refs)):
++            if group_id != gid or pos != i or set(scores) != set(_JUDGE_NAMES):
++                raise RuntimeError("Early DQA group, position or judge mismatch")
++            if scores.keys() & all_scores[i].keys():
++                raise RuntimeError("Duplicate early DQA item")
++            all_scores[i].update(scores)
++            failed.update(errors)
++            acc[0] += counts[0]
++            acc[1] += counts[1]
++        for i, scores in enumerate(all_scores):
++            if set(scores) != set(names):
++                raise RuntimeError("Incomplete DQA reward coverage")
++            all_scores[i] = {name: 0.0 if name in failed else scores[name] for name in names}
++
+     # Aggregate weighted total_score
+-    for i in range(num_samples):
++    for i in range(len(samples)):
+         total = 0.0
+         for name, weight in REWARD_CONFIG:
+             score = all_scores[i].get(name, 0.0)
+@@ -2273,6 +2311,14 @@ def _compute_batch_rewards_local(samples):
+     return _compute_batch_rewards(samples)
+
+
++async def _score_single_judges(gid: str, pos: int, response: str, metadata: dict) -> tuple:
++    # Keep the process-local ContextVar out of the Ray actor class closure.
++    failed = set()
++    row = Sample(response=response, metadata=metadata)
++    scores = await _score_items([row], _JUDGE_NAMES, failed)
++    return gid, pos, scores[0], failed, _genrm_acc.get()
++
++
+ def _get_reward_worker_cls():
+     """Lazily build the Ray actor class so ``import ray`` stays off the
+     in-process path (DQA_REWARD_WORKERS=0)."""
+@@ -2287,6 +2333,12 @@ def _get_reward_worker_cls():
+                 if any(name == "reward_dqa_posterior_pointwise" for name, _ in REWARD_CONFIG):
+                     _get_posterior_tokenizer()
+
++            async def single_judges(self, gid: str, pos: int, response: str, metadata: dict) -> tuple:
++                return await _score_single_judges(gid, pos, response, metadata)
++
++            async def complete_group(self, samples: list[Sample], pending: tuple) -> list[dict]:
++                return await _compute_batch_rewards(samples, pending=pending)
++
+             async def compute(self, args, samples):
+                 # ``args`` arrives as an ObjectRef materialised by Ray; it is
+                 # accepted so the worker sees the same Namespace as the caller.
+@@ -2363,6 +2415,55 @@ def _get_reward_args_ref(args):
+ # Entry point (async wrapper for Relax reward interface)
+ # ===========================================================================
+
++class _EarlyGroup:
++    """Use one worker for the group and keep one reference per answer."""
++
++    def __init__(self, size: int, workers: int) -> None:
++        self.worker = _next_reward_worker(workers)
++        self.gid = uuid.uuid4().hex
++        self.refs = [None] * size
++        self.join_ref = None
++        self.cancelled = False
++
++    def submit(self, pos: int, row: Sample) -> None:
++        if self.cancelled:
++            return
++        if self.refs[pos] is not None or row.response is None:
++            raise RuntimeError("Missing or duplicate early DQA answer")
++        self.refs[pos] = self.worker.single_judges.remote(self.gid, pos, row.response, row.metadata)
++
++    async def finish(self, samples: list[Sample]) -> list[dict]:
++        if self.cancelled or self.join_ref is not None or any(ref is None for ref in self.refs):
++            raise RuntimeError("Invalid early DQA group state")
++        self.join_ref = self.worker.complete_group.remote(samples, (self.gid, tuple(self.refs)))
++        return await self.join_ref
++
++    def cancel(self) -> None:
++        import ray
++
++        if self.cancelled:
++            return
++        self.cancelled = True
++        for ref in [self.join_ref, *self.refs]:
++            if ref is not None:
++                try:
++                    ray.cancel(ref, force=False)
++                except Exception:
++                    logger.warning("Could not cancel an outstanding DQA reward task")
++
++
++def _begin_group(size: int) -> _EarlyGroup | None:
++    if not _use_genrm_judge():
++        return None
++    workers = _reward_workers()
++    # Four individual calls and the join must fit on this async actor.
++    if size != 4 or workers <= 0 or _env_int("DQA_REWARD_WORKER_CONCURRENCY", 1000) < size + 1:
++        return None
++    if len(REWARD_CONFIG) != 34 or len(_JUDGE_NAMES) != 19 or "yewu_time_judge" in _GROUP_NAMES:
++        return None
++    return _EarlyGroup(size, workers)
++
++
+ _reward_call_count = 0
+
+
+@@ -2386,6 +2487,10 @@ async def reward_func(args, sample_or_samples, **kwargs):
+         samples = [sample_or_samples]
+
+     _reward_call_count += 1
++    early_group = kwargs.get("early_group")
++    if early_group is not None:
++        # Never re-score an already submitted group on a worker or join failure.
++        return await early_group.finish(samples)
+
+     num_workers = _reward_workers()
+     if num_workers > 0:
+@@ -2403,5 +2508,8 @@ async def reward_func(args, sample_or_samples, **kwargs):
+     return results[0]
+
+
++reward_func.begin_group = _begin_group
++
++
+ # Check on every worker as well as on the submitting driver.
+ validate_reward_configuration()

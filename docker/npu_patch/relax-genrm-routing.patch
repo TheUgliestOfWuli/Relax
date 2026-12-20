@@ -1,0 +1,198 @@
+diff --git a/relax/components/genrm.py b/relax/components/genrm.py
+index 7f7b362..015ed65 100644
+--- a/relax/components/genrm.py
++++ b/relax/components/genrm.py
+@@ -14,6 +14,7 @@ fall back to the sole "__default__" instance (the legacy single-model config).
+ import asyncio
+ import time
+ from argparse import Namespace
++from bisect import bisect_left
+ from itertools import cycle
+ from typing import Any, List, Optional, Union
+
+@@ -104,16 +105,58 @@ class GenerateResponse(BaseModel):
+
+
+ class _EngineCacheState:
+-    """Per-instance round-robin cache over a GenRMManager's live engine list.
++    """Live endpoints and in-flight HTTP counts local to this Serve replica.
+
+     Isolated per route_key so a dead/rebuilt engine on one instance never
+     perturbs another instance's cycle.
+     """
+
+-    def __init__(self) -> None:
++    def __init__(self, engine_config: Optional[dict] = None) -> None:
+         self.hosts_ports: Optional[list] = None
+         self.cycle: Optional[Any] = None
+         self.refreshed_at: float = 0.0
++        self.inflight: dict[tuple[str, int], int] = {}
++        config = engine_config or {}
++        graph = config.get("cuda_graph_config")
++        decode = graph.get("decode") if isinstance(graph, dict) else None
++        sizes = decode.get("bs") if isinstance(decode, dict) else None
++        self.decode_bs: tuple[int, ...] = ()
++        if not config.get("disable_cuda_graph") and isinstance(sizes, (list, tuple)):
++            if all(type(size) is int and size > 0 for size in sizes):
++                self.decode_bs = tuple(sorted(set(sizes)))
++
++    def pick_index(self, hosts_ports: list[tuple[str, int]]) -> int:
++        """Prefer idle engines, then minimize the extra padded decode batch size."""
++        n = len(hosts_ports)
++        offset = next(self.cycle) % n
++        grid = self.decode_bs
++        if not grid or n == 1:
++            return offset
++
++        # HTTP requests estimate active sequences on this replica. Only consider
++        # engines within eight requests of the lightest load, or idle ones if any.
++        loads = [self.inflight.get((host, port), 0) for host, port in hosts_ports]
++        low = min(loads)
++        limit = 0 if low == 0 else low + 8
++
++        def padded(size: int) -> int:
++            if size == 0 or size > grid[-1]:
++                return size
++            return grid[bisect_left(grid, size)]
++
++        def cost(i: int) -> tuple[int, int, int]:
++            size = loads[i]
++            return padded(size + 1) - padded(size), size, (i - offset) % n
++
++        return min((i for i in range(n) if loads[i] <= limit), key=cost)
++
++    def release(self, endpoint: tuple[str, int]) -> None:
++        # Recovery can change list positions. Release the original host and port.
++        remaining = self.inflight[endpoint] - 1
++        if remaining:
++            self.inflight[endpoint] = remaining
++        else:
++            del self.inflight[endpoint]
+
+     def invalidate(self) -> None:
+         now = time.monotonic()
+@@ -218,7 +261,9 @@ class GenRM(Base):
+         # Legacy single-instance configurations resolve to the sole default manager.
+         self.genrm_managers = create_genrm_managers(config, pg, runtime_env=runtime_env)
+         self.instance_specs = config._genrm_instances_resolved
+-        self._engine_caches: dict[str, _EngineCacheState] = {key: _EngineCacheState() for key in self.genrm_managers}
++        self._engine_caches: dict[str, _EngineCacheState] = {
++            key: _EngineCacheState(self.instance_specs[key].get("engine_config")) for key in self.genrm_managers
++        }
+         self._logger.info(f"GenRM service initialized successfully: instances={list(self.genrm_managers)}")
+
+         # Load one tokenizer per instance -- distinct instances may be distinct
+@@ -315,8 +360,7 @@ class GenRM(Base):
+         return key
+
+     def _pick_engine(self, route_key: Optional[str]) -> tuple[str, int, str, int]:
+-        """Round-robin one live engine of the instance selected by
+-        ``route_key``, refreshing that instance's cache if it was dropped."""
++        """Select one live engine, refreshing the instance cache when necessary."""
+         key = self._resolve_instance_key(route_key)
+         cache = self._engine_caches[key]
+         if cache.needs_refresh():
+@@ -327,10 +371,7 @@ class GenRM(Base):
+         if not hosts_ports:
+             raise RuntimeError(f"No genRM engines available for instance '{key}'")
+
+-        # Thread-safe round-robin via itertools.cycle (next() is atomic in CPython).
+-        # Re-read the local alias, not cache.*, so a concurrent invalidation
+-        # can't make the index and the list disagree.
+-        idx = next(cache.cycle) % len(hosts_ports)
++        idx = cache.pick_index(hosts_ports)
+         host, port = hosts_ports[idx]
+         return key, idx, host, port
+
+@@ -342,7 +383,7 @@ class GenRM(Base):
+         self, route_key: Optional[str], messages: list[dict], sampling_params: Optional[dict] = None
+     ) -> str:
+         """Generate judge text on an engine of the selected instance."""
+-        key, _, host, port = self._pick_engine(route_key)
++        key = self._resolve_instance_key(route_key)
+         sampling_config = self.instance_specs[key]["sampling_config"]
+         chat_template_kwargs = sampling_config.get("chat_template_kwargs", {}) or {}
+         defaults = {
+@@ -381,7 +422,12 @@ class GenRM(Base):
+         # bursty colocate contention), absorbing them before they surface as a 500
+         # to the client. Set 1 to disable.
+         retry_attempts = Envs.GENRM_ENGINE_RETRY_ATTEMPTS
++        cache = self._engine_caches[key]
+         for _attempt in range(1, retry_attempts + 1):
++            # No await between selection and reservation on this event loop.
++            _, _, host, port = self._pick_engine(key)
++            endpoint = (host, port)
++            cache.inflight[endpoint] = cache.inflight.get(endpoint, 0) + 1
+             try:
+                 resp = await self._http_client.post(f"http://{host}:{port}{path}", json=payload)
+                 resp.raise_for_status()
+@@ -398,11 +444,13 @@ class GenRM(Base):
+                     # replacement will come back on a different port, so drop the
+                     # cache and re-pick — retrying the same dead host is useless.
+                     if status == 0:
+-                        self._engine_caches[key].invalidate()
+-                    key, _, host, port = self._pick_engine(route_key)
+-                    await asyncio.sleep(0.3 * _attempt)
+-                    continue
+-                raise
++                        cache.invalidate()
++                else:
++                    raise
++            finally:
++                cache.release(endpoint)
++            # Release the failed request before the next engine selection.
++            await asyncio.sleep(0.3 * _attempt)
+         output = resp.json()
+         if has_image:
+             return output["choices"][0]["message"]["content"] or ""
+diff --git a/tests/cpu/components/test_genrm_generate.py b/tests/cpu/components/test_genrm_generate.py
+index e446280..225dd76 100644
+--- a/tests/cpu/components/test_genrm_generate.py
++++ b/tests/cpu/components/test_genrm_generate.py
+@@ -8,7 +8,7 @@ import pytest
+ from fastapi import FastAPI
+
+ from relax.components.base import Base
+-from relax.components.genrm import GenerateRequest, GenRM
++from relax.components.genrm import GenerateRequest, GenRM, _EngineCacheState
+ from relax.components.rollout_judge_backend import RolloutJudgeBackend
+ from relax.utils.genrm_client import GenRMClient
+
+@@ -27,7 +27,9 @@ async def test_genrm_generate_forwards_image_messages_to_judge():
+         },
+     ]
+     replica = object.__new__(GenRM.func_or_class)
+-    replica._pick_engine = lambda key: (key, 0, "judge.example.org", 80)
++    replica.genrm_managers = {"vision": object()}
++    replica._engine_caches = {"vision": _EngineCacheState()}
++    replica._engine_caches["vision"].refresh([("judge.example.org", 80)])
+     replica.instance_specs = {
+         "vision": {
+             "sampling_config": {"max_response_len": 128, "chat_template_kwargs": {"enable_thinking": False}},
+@@ -52,6 +54,7 @@ async def test_genrm_generate_forwards_image_messages_to_judge():
+     assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+     assert payload.get("max_completion_tokens", payload.get("max_tokens")) == 17
+     assert result.response == "PASS"
++    assert not replica._engine_caches["vision"].inflight
+
+
+ @pytest.mark.asyncio
+@@ -59,7 +62,9 @@ async def test_genrm_generate_forwards_image_messages_to_judge():
+ async def test_invalid_image_reaches_client_without_retry(status: int):
+     replica = object.__new__(GenRM.func_or_class)
+     Base.__init__(replica)
+-    replica._pick_engine = lambda key: (key, 0, "judge.example.org", 80)
++    replica.genrm_managers = {"vision": object()}
++    replica._engine_caches = {"vision": _EngineCacheState()}
++    replica._engine_caches["vision"].refresh([("judge.example.org", 80)])
+     replica.instance_specs = {"vision": {"sampling_config": {}}}
+     app = FastAPI()
+     app.post("/generate")(replica.generate)
+@@ -76,6 +81,7 @@ async def test_invalid_image_reaches_client_without_retry(status: int):
+             await client.generate(messages, route_key="vision")
+
+     assert (error.value.response.status_code, engine.call_count) == (status, 1)
++    assert not replica._engine_caches["vision"].inflight
+
+
+ @pytest.mark.asyncio

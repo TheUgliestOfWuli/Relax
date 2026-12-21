@@ -1036,3 +1036,29 @@ index 31782ac..ffe1cb0 100644
                  flatten_state_dict=False,
                  flatten_sharded_tensors=False,
              ),
+diff --git a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+--- a/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
++++ b/megatron/core/optimizer/cpu_offloading/hybrid_optimizer.py
+@@ -373,12 +373,18 @@
+             fp32_param = self.param_to_fp32_param[param]
+             fp32_param.data.copy_(v["master_param"])
+
++    @torch.no_grad()
+     def update_fp32_param_by_new_param(self):
+         """
+-        Update the fp32 parameters by the new parameters.
+-        """
+-        for param, fp32_param in self.param_to_fp32_param.items():
+-            fp32_param.data.copy_(param)
++        Refresh optimizer copies after loading new model parameters.
++
++        Already-FP32 parameters can also have a separate CPU copy, even though
++        they are absent from param_to_fp32_param. Leaving that copy stale would
++        overwrite the loaded model parameter on the first optimizer step.
++        """
++        for param, inner_param in self.param_to_inner_param.items():
++            if inner_param is not param:
++                inner_param.copy_(param)
+
+     def _register_load_state_dict_hooks(self):
+         def pre_load_state_dict_hook(self, state_dict):

@@ -446,7 +446,7 @@ TRAIN_ARGS=(
 # Only the head submits the job. Multinode recreates Ray on these dedicated nodes.
 if [[ ${DRY_RUN:-0} != 1 ]]; then
     [[ -r "$RELAX/examples/dqa_vlm/reward_dqa_vlm_qwen38.py" ]] || {
-        echo "Install examples/dqa_vlm and apply dqa-reward-worker.patch first" >&2
+        echo "Install examples/dqa_vlm first" >&2
         exit 2
     }
     if [[ $mode == multinode ]]; then
